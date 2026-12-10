@@ -5709,18 +5709,26 @@ Strata primary から切り替えた。Companion は `127.0.0.1:18091`
 rollback: `docker compose --profile p40 stop main` →
 `systemctl --user enable --now strata.service` →
 `~/.config/companion/env.bak-20261210-pre-qwen4` を `env` に戻し、
-`strata.conf` を元に戻して companion を再起動。`/srv/llm/.env` は
-`.env.bak-20261210-pre-qwen4` から戻す。
+`autonomy.env.bak-20261210-pre-qwen4` も戻す（env を戻したうえで
+`build-trial-operator.mts` を再実行してもよい。`currentModel` が
+`local-chat` に戻らないと起動が `trial currentModel must match` で落ちる）。
+`strata.conf` を元に戻して companion を再起動し、`supervise resume` を実行。
+`/srv/llm/.env` は `.env.bak-20261210-pre-qwen4` から戻す。
 
 既知の障害 (2026-12-10): nvidia ランタイムでは GPU コンテナが作れない。
-`failed to fulfil mount request: open /run/nvidia-persistenced/socket` で
-失敗する（hook はこの mount を無条件に足す）。加えてユーザー空間が
-580.196.07 でカーネルモジュール 580.178.04 と一致せず NVML も失敗する
-(`nvidia-persistenced` は 2026-12-04 から停止)。CUDA 自体は動くため
-`main` は `runtime: runc` + device ノード + ホストの `libcuda.so.1` /
-`libnvidia-ptxjitcompiler.so.1` の bind mount で動かしている。NVML が一致し
-persistenced が動く状態に戻ったら nvidia ランタイム + `deploy.resources`
-へ戻すこと。ドライバ更新後はコンテナを作り直す（bind mount は作成時に解決）。
+原因は `/var/run/cdi/nvidia.yaml` が 2026-10-22 に driver 580.178.04 向けに
+生成されたまま残っていること（`config.toml` の `mode = "auto"` が CDI を
+優先し、spec は `/run/nvidia-persistenced/socket` と
+`libcuda.so.580.178.04` などの存在しないパスを要求する）。2026-11-18 の
+ドライバ更新でユーザー空間は 580.196.07、カーネルモジュールは 580.178.04 の
+ままなので NVML も失敗する (`nvidia-persistenced` は 2026-12-04 から停止)。
+CUDA 自体は動く（strata が `/dev/nvidia0` を使用）。`/var/run` は tmpfs で、
+起動時に `nvidia-cdi-refresh.service` (path unit は enabled) が spec を
+作り直すため、再起動後は `deploy.resources` の標準構成へ戻せるか再試験する
+（spec に persistenced socket が残る場合は persistenced を起動するか runc
+構成を継続）。それまでは `main` を `runtime: runc` + device ノード + ホストの
+`libcuda.so.1` / `libnvidia-ptxjitcompiler.so.1` の bind mount で動かす。
+ドライバ更新後はコンテナを作り直す（bind mount は作成時に解決）。
 
 ### Gemma MTP 投機デコード（履歴・rollback 専用）
 

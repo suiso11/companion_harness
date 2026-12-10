@@ -42,15 +42,17 @@ services:
       LLAMA_API_KEY: ${LLAMA_API_KEY}
     volumes:
       - /srv/models/huggingface:/root/.cache/huggingface
-      # Not the nvidia runtime: the 2026-11-18 driver update left user space
-      # 580.196.07 against kernel module 580.178.04, so nvidia-container-cli
-      # fails (NVML mismatch) and its unconditional
-      # /run/nvidia-persistenced/socket mount fails while persistenced is
-      # stopped — every GPU container dies at create time. CUDA itself works
-      # (strata drives /dev/nvidia0), so use runc with the device nodes and
-      # the host's driver user-space libs. Revert to the nvidia runtime once
-      # NVML matches and persistenced runs. These paths resolve at create:
-      # recreate the container after a driver upgrade.
+      # Not the nvidia runtime: /var/run/cdi/nvidia.yaml is a stale CDI spec
+      # generated 2026-10-22 for driver 580.178.04 (config mode = "auto"
+      # prefers it). It lists /run/nvidia-persistenced/socket and
+      # libcuda.so.580.178.04 etc., none of which exist after the 2026-11-18
+      # driver update (user space 580.196.07), so every nvidia-runtime
+      # container dies at create with "failed to fulfil mount request".
+      # CUDA itself works (strata drives /dev/nvidia0). Use runc with the
+      # device nodes and the host's driver user-space libs; a reboot
+      # regenerates /var/run/cdi via nvidia-cdi-refresh, after which the
+      # standard deploy.resources reservation can be restored. These paths
+      # resolve at create: recreate the container after a driver upgrade.
       - /usr/lib/x86_64-linux-gnu/libcuda.so.1:/usr/lib/x86_64-linux-gnu/libcuda.so.1:ro
       - /usr/lib/x86_64-linux-gnu/libnvidia-ptxjitcompiler.so.1:/usr/lib/x86_64-linux-gnu/libnvidia-ptxjitcompiler.so.1:ro
     ports:
