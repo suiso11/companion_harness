@@ -5663,6 +5663,73 @@ rollback (Gemma 4 26B-A4B へ戻す):
 Gemma の GGUF と MTP draft (`specdec/mtp-gemma-4-26B-A4B-it-Q8_0.gguf`) は
 ディスクに残っているため、rollback に再ダウンロードは不要。
 
+### メインチャットモデル (Qwen4-35B-A3B + Multilingual Fix LoRA) — 2026-12-10 稼働
+
+Strata primary から切り替えた。Companion は `127.0.0.1:18091`
+(`companion-main`) を直接見る。strata.service は停止・disable 済み。
+
+- ベース: `Qwen/Qwen4-35B-A3B`、Unsloth `UD-IQ3_S`
+  (18,288,935,008 + 11,520,258,240 bytes)。配置先
+  `/srv/models/huggingface/qwen4-35b-a3b/UD-IQ3_S/`。
+- LoRA: `LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA`
+  `qwen4-35b-a3b-multilingual-fix.gguf` (18,527,744 bytes,
+  sha256 `b126f7b3…` = カード記載値)。`output.weight` のみの rank-37。
+- llama.cpp は digest `sha256:69767ed0…` (build 13119) 以上が必要。旧 pin
+  b11541 は arch `qwen4exp` を知っていても pre-tokenizer `qwen4` を知らず、
+  `error loading model vocabulary` で落ちる。
+- 2 枚目の shard は `per_layer_token_embd` テーブル。`-ot
+  per_layer_token_embd=CPU --load-mode mmap --lazy-mode on` でホスト RAM に
+  置き、P40 には約 18.3 GiB の重みだけを載せる。`-c 65536` / q8_0 KV /
+  `--parallel 2 --kv-unified` / `--reasoning-budget 2048` は据え置き。
+- 実測 (2026-12-10, P40): 初回ロード約 80 秒、decode 約 44 tok/s、
+  prefill 約 864 tok/s @3k。LoRA は `/lora-adapters` で scale 1.0 を確認。
+- 日本語 6 プロンプト (thinking ON, T=0.8) の外国語混入は scale 0 で 3/6、
+  scale 1 で 1/6。thinking OFF + T=1.0 では両方に混入が残るため、Companion は
+  thinking を切らないこと。
+
+カットオーバー（再実行する場合）:
+
+1. `systemctl --user stop strata.service && systemctl --user disable strata.service`
+2. `cd /srv/llm && docker compose --profile p40 up -d main`
+3. `~/.config/companion/env` の `COMPANION_MODEL_JSON` を
+   `{"adapter":"openai-compatible","baseUrl":"http://127.0.0.1:18091","model":"companion-main","apiKey":"<LLAMA_API_KEY>"}`
+   に変更。`model` を変えたら 4 も必須（autonomy profile は `currentModel` を
+   凍結しており、食い違うと起動が
+   `trial currentModel must match model config` で落ちる）
+4. 試行プロファイルを作り直す:
+   `pnpm --filter @companion/server exec tsx "$PWD/scripts/deploy/build-trial-operator.mts"`
+   （`~/.config/companion/autonomy.env` の `currentModel` が新しい名前に追従する）
+5. `~/.config/systemd/user/companion.service.d/strata.conf` の待機 URL を
+   18091 に変え、`Wants/After=strata.service` を外す
+6. `systemctl --user daemon-reload && systemctl --user restart companion.service`。
+   systemd の SIGTERM は operator stop として永続化されるため、起動後に
+   `pnpm --filter @companion/server supervise resume` が要る（同梱の
+   supervisor 節を参照）
+
+rollback: `docker compose --profile p40 stop main` →
+`systemctl --user enable --now strata.service` →
+`~/.config/companion/env.bak-20261210-pre-qwen4` を `env` に戻し、
+`autonomy.env.bak-20261210-pre-qwen4` も戻す（env を戻したうえで
+`build-trial-operator.mts` を再実行してもよい。`currentModel` が
+`local-chat` に戻らないと起動が `trial currentModel must match` で落ちる）。
+`strata.conf` を元に戻して companion を再起動し、`supervise resume` を実行。
+`/srv/llm/.env` は `.env.bak-20261210-pre-qwen4` から戻す。
+
+既知の障害 (2026-12-10): nvidia ランタイムでは GPU コンテナが作れない。
+原因は `/var/run/cdi/nvidia.yaml` が 2026-10-22 に driver 580.178.04 向けに
+生成されたまま残っていること（`config.toml` の `mode = "auto"` が CDI を
+優先し、spec は `/run/nvidia-persistenced/socket` と
+`libcuda.so.580.178.04` などの存在しないパスを要求する）。2026-11-18 の
+ドライバ更新でユーザー空間は 580.196.07、カーネルモジュールは 580.178.04 の
+ままなので NVML も失敗する (`nvidia-persistenced` は 2026-12-04 から停止)。
+CUDA 自体は動く（strata が `/dev/nvidia0` を使用）。`/var/run` は tmpfs で、
+起動時に `nvidia-cdi-refresh.service` (path unit は enabled) が spec を
+作り直すため、再起動後は `deploy.resources` の標準構成へ戻せるか再試験する
+（spec に persistenced socket が残る場合は persistenced を起動するか runc
+構成を継続）。それまでは `main` を `runtime: runc` + device ノード + ホストの
+`libcuda.so.1` / `libnvidia-ptxjitcompiler.so.1` の bind mount で動かす。
+ドライバ更新後はコンテナを作り直す（bind mount は作成時に解決）。
+
 ### Gemma MTP 投機デコード（履歴・rollback 専用）
 
 2026-10-22 以降、メインチャットモデルは Huihui Ornith 1.5 35B A3B。
