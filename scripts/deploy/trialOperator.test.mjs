@@ -1,7 +1,16 @@
 // Pure tests for the frozen trial-operator builder helpers, plus a static
 // ordering test for the deploy integration (build after install, before
 // restart, and never fatal to the app deploy).
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -629,21 +638,147 @@ describe("selectCheckCommands", () => {
   });
 });
 
+describe("restart_companion behaviour", () => {
+  const source = readFileSync(join(HERE, "companion-deploy.sh"), "utf8");
+  const helperStart = source.indexOf("restart_companion() {");
+  const helper = source.slice(
+    helperStart,
+    source.indexOf("\n}\n", helperStart) + 3,
+  );
+
+  function runScenario({ supervisor, pidMode, status = "plannedRestart=no" }) {
+    const dir = mkdtempSync(join(tmpdir(), "restart-companion-"));
+    const bin = join(dir, "bin");
+    mkdirSync(bin);
+    const counter = join(dir, "counter");
+    const marker = join(dir, "systemctl-ran");
+    writeFileSync(counter, "0");
+    const fake = (name, lines) => {
+      writeFileSync(join(bin, name), `#!/bin/sh\n${lines.join("\n")}\n`);
+      chmodSync(join(bin, name), 0o755);
+    };
+    fake("pgrep", [
+      'case "$*" in',
+      "  *-P*index.ts*)",
+      '    n=$(cat "$FAKE_COUNTER")',
+      "    n=$((n + 1))",
+      '    echo "$n" > "$FAKE_COUNTER"',
+      '    if [ "$FAKE_PID_MODE" = "stable" ]; then echo 100',
+      '    elif [ "$n" -eq 1 ]; then echo 100',
+      "    else echo 200",
+      "    fi",
+      "    exit 0",
+      "    ;;",
+      "  *-P*)",
+      "    # tsx loader service: always present, never the server child",
+      "    echo 50",
+      "    exit 0",
+      "    ;;",
+      "  *)",
+      '    if [ "$FAKE_SUPERVISOR" = "yes" ]; then echo 555; exit 0; fi',
+      "    exit 1",
+      "    ;;",
+      "esac",
+    ]);
+    fake("pnpm", [
+      'case "$*" in',
+      '  *"supervise status"*) echo "$FAKE_STATUS"; exit 0 ;;',
+      "  *) exit 0 ;;",
+      "esac",
+    ]);
+    fake("systemctl", ['echo ran > "$FAKE_MARKER"', "exit 0"]);
+    fake("sleep", ["exit 0"]);
+    const body = [
+      "set -u",
+      'log() { printf "%s\\n" "$*" >&2; }',
+      helper,
+      "restart_companion",
+    ].join("\n");
+    const result = spawnSync("sh", ["-c", body], {
+      encoding: "utf8",
+      env: {
+        PATH: `${bin}:${process.env.PATH ?? ""}`,
+        DEPLOY_DIR: "/home/deploy",
+        SUPERVISE_RESTART_WAIT_SECS: "3",
+        FAKE_SUPERVISOR: supervisor ? "yes" : "no",
+        FAKE_PID_MODE: pidMode,
+        FAKE_STATUS: status,
+        FAKE_COUNTER: counter,
+        FAKE_MARKER: marker,
+      },
+    });
+    return { code: result.status, marker: existsSync(marker) };
+  }
+
+  it("falls back to systemctl when no supervisor runs", () => {
+    const result = runScenario({ supervisor: false, pidMode: "change" });
+    expect(result.code).toBe(0);
+    expect(result.marker).toBe(true);
+  });
+
+  it("succeeds once the supervisor child PID is replaced", () => {
+    const result = runScenario({ supervisor: true, pidMode: "change" });
+    expect(result.code).toBe(0);
+    expect(result.marker).toBe(false);
+  });
+
+  it("fails when the child PID never changes", () => {
+    const result = runScenario({ supervisor: true, pidMode: "stable" });
+    expect(result.code).toBe(1);
+    expect(result.marker).toBe(false);
+  });
+
+  it("does not treat the restart as done while plannedRestart is pending", () => {
+    const result = runScenario({
+      supervisor: true,
+      pidMode: "change",
+      status: "plannedRestart=yes",
+    });
+    expect(result.code).toBe(1);
+  });
+});
+
 describe("companion-deploy.sh trial-operator ordering", () => {
   const source = readFileSync(join(HERE, "companion-deploy.sh"), "utf8");
   const installAt = source.indexOf(
     "pnpm install --frozen-lockfile\n\n# --- frozen trial operator",
   );
   const buildAt = source.indexOf("build-trial-operator.mts");
-  const restartAt = source.indexOf(
-    "systemctl --user restart companion.service",
-    buildAt,
-  );
+  const restartAt = source.indexOf("restart_companion", buildAt);
 
   it("builds after install and before the restart", () => {
     expect(installAt).toBeGreaterThan(-1);
     expect(buildAt).toBeGreaterThan(installAt);
     expect(restartAt).toBeGreaterThan(buildAt);
+  });
+
+  it("builds the UI before the planned restart", () => {
+    const uiAt = source.indexOf("build:ui", buildAt);
+    expect(uiAt).toBeGreaterThan(buildAt);
+    expect(uiAt).toBeLessThan(restartAt);
+  });
+
+  it("waits for a replaced child before treating the restart as done", () => {
+    const helperAt = source.indexOf("\nrestart_companion() {") + 1;
+    expect(helperAt).toBeGreaterThan(0);
+    const helperEnd = source.indexOf("\n}\n", helperAt);
+    const body = source.slice(helperAt, helperEnd);
+    expect(body).toContain("pgrep -P");
+    expect(body).toContain("plannedRestart=no");
+    expect(body).toContain("supervise restart");
+    expect(body).toContain("systemctl --user restart companion.service");
+  });
+
+  it("launcher builds the UI and execs the supervisor", () => {
+    const launcher = readFileSync(
+      join(HERE, "../../run-google-readonly.sh"),
+      "utf8",
+    );
+    expect(launcher).toContain("node apps/server/scripts/build-ui.mjs");
+    expect(launcher).toContain(
+      '"$COMPANION_DIR/apps/server/src/supervisor_cli.ts" start',
+    );
+    expect(launcher).not.toContain("exec pnpm start");
   });
 
   it("restores the previous trial profile before a rollback restart", () => {
@@ -653,7 +788,7 @@ describe("companion-deploy.sh trial-operator ordering", () => {
     expect(body).toContain("$TRIAL_BACKUP_DIR/operator.json");
     expect(body).toContain("$TRIAL_BACKUP_DIR/autonomy.env");
     expect(body.indexOf("TRIAL_BACKUP_DIR/operator.json")).toBeLessThan(
-      body.indexOf("systemctl --user restart"),
+      body.indexOf("restart_companion"),
     );
   });
 
@@ -677,7 +812,7 @@ describe("companion-deploy.sh trial-operator ordering", () => {
     expect(block).toContain("COMPANION_AUTODISPATCH_JSON");
     expect(block).not.toContain("autonomy.env left unchanged");
     expect(block.indexOf("TRIAL_ENV_TMP")).toBeLessThan(
-      source.indexOf("systemctl --user restart", buildAt),
+      source.indexOf("restart_companion", buildAt),
     );
   });
 
