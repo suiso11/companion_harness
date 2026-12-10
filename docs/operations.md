@@ -5715,20 +5715,42 @@ rollback: `docker compose --profile p40 stop main` →
 `strata.conf` を元に戻して companion を再起動し、`supervise resume` を実行。
 `/srv/llm/.env` は `.env.bak-20261210-pre-qwen4` から戻す。
 
-既知の障害 (2026-12-10): nvidia ランタイムでは GPU コンテナが作れない。
-原因は `/var/run/cdi/nvidia.yaml` が 2026-10-22 に driver 580.178.04 向けに
-生成されたまま残っていること（`config.toml` の `mode = "auto"` が CDI を
-優先し、spec は `/run/nvidia-persistenced/socket` と
-`libcuda.so.580.178.04` などの存在しないパスを要求する）。2026-11-18 の
-ドライバ更新でユーザー空間は 580.196.07、カーネルモジュールは 580.178.04 の
-ままなので NVML も失敗する (`nvidia-persistenced` は 2026-12-04 から停止)。
-CUDA 自体は動く（strata が `/dev/nvidia0` を使用）。`/var/run` は tmpfs で、
-起動時に `nvidia-cdi-refresh.service` (path unit は enabled) が spec を
-作り直すため、再起動後は `deploy.resources` の標準構成へ戻せるか再試験する
-（spec に persistenced socket が残る場合は persistenced を起動するか runc
-構成を継続）。それまでは `main` を `runtime: runc` + device ノード + ホストの
-`libcuda.so.1` / `libnvidia-ptxjitcompiler.so.1` の bind mount で動かす。
-ドライバ更新後はコンテナを作り直す（bind mount は作成時に解決）。
+ホストの GPU コンテナ (2026-12-10): この compose の `main` は標準の
+`deploy.resources` (nvidia ランタイム) を使う。ただし 2026-12-10 に稼働中の
+コンテナを作ったときは、下記の CDI spec 問題のため runc + device ノード +
+ホストの `libcuda.so.1` / `libnvidia-ptxjitcompiler.so.1` bind mount の暫定
+構成を使った (PR #281)。稼働中のコンテナはその構成のまま動き続け、
+**再起動後に作り直すまで** この標準構成には切り替わらない。
+
+原因: `/var/run/cdi/nvidia.yaml` が 2026-10-22 に driver 580.178.04 向けと
+して生成されたまま `/var/run` (tmpfs) に残っている。`config.toml` の
+`mode = "auto"` が CDI を優先し、spec は `/run/nvidia-persistenced/socket` と
+`libcuda.so.580.178.04` など現存しないパスを要求するため、nvidia ランタイム
+のコンテナは create 時に `failed to fulfil mount request` で落ちる。さらに
+2026-11-18 のドライバ更新でユーザー空間は 580.196.07、カーネルモジュールは
+580.178.04 のままで NVML も失敗する (`nvidia-persistenced` は 2026-12-04 から
+停止)。CUDA 自体は動く（strata が `/dev/nvidia0` を使用）。
+
+再起動後の標準構成への復帰:
+
+1. 再起動で `/var/run/cdi/nvidia.yaml` が `nvidia-cdi-refresh.service`
+   (path unit は enabled) により現行ドライバで作り直され、カーネルモジュール
+   も 580.196.07 で読み直される。`nvidia-smi -L` が通ることを確認する。
+2. `nvidia-persistenced` が止まっていて spec が socket を要求する場合は
+   `sudo systemctl start nvidia-persistenced`。
+3. `~/companion_master/ops/llm/apply.sh --yes` で repo の標準 compose を
+   `/srv/llm` へ反映し、`cd /srv/llm && docker compose --profile p40 up -d
+   --force-recreate main` で作り直す。
+4. `/v1/models` が `companion-main`、`/lora-adapters` が scale 1.0、生成と
+   多言語応答を確認する。
+5. 失敗したら runc 暫定構成へ戻す:
+   `git show 9fd44d5:ops/llm/compose.yaml > /srv/llm/compose.yaml` →
+   `docker compose --profile p40 up -d --force-recreate main`
+   (9fd44d5 = PR #281 の暫定構成)。
+
+注意: 再起動前は `--profile p40 up` を実行しない（標準構成は stale CDI spec で
+失敗する）。稼働中の runc コンテナはそのまま動き続ける。ドライバ更新後は
+コンテナを作り直す（bind mount / spec は作成時に解決）。
 
 ### Gemma MTP 投機デコード（履歴・rollback 専用）
 

@@ -42,29 +42,25 @@ services:
       LLAMA_API_KEY: ${LLAMA_API_KEY}
     volumes:
       - /srv/models/huggingface:/root/.cache/huggingface
-      # Not the nvidia runtime: /var/run/cdi/nvidia.yaml is a stale CDI spec
-      # generated 2026-10-22 for driver 580.178.04 (config mode = "auto"
-      # prefers it). It lists /run/nvidia-persistenced/socket and
-      # libcuda.so.580.178.04 etc., none of which exist after the 2026-11-18
-      # driver update (user space 580.196.07), so every nvidia-runtime
-      # container dies at create with "failed to fulfil mount request".
-      # CUDA itself works (strata drives /dev/nvidia0). Use runc with the
-      # device nodes and the host's driver user-space libs; a reboot
-      # regenerates /var/run/cdi via nvidia-cdi-refresh, after which the
-      # standard deploy.resources reservation can be restored. These paths
-      # resolve at create: recreate the container after a driver upgrade.
-      - /usr/lib/x86_64-linux-gnu/libcuda.so.1:/usr/lib/x86_64-linux-gnu/libcuda.so.1:ro
-      - /usr/lib/x86_64-linux-gnu/libnvidia-ptxjitcompiler.so.1:/usr/lib/x86_64-linux-gnu/libnvidia-ptxjitcompiler.so.1:ro
     ports:
       # Loopback only: Companion's COMPANION_MODEL_JSON points here while the
       # Strata primary (127.0.0.1:8091) is stopped.
       - "127.0.0.1:18091:8080"
-    runtime: runc
-    devices:
-      - /dev/nvidia0
-      - /dev/nvidiactl
-      - /dev/nvidia-uvm
-      - /dev/nvidia-uvm-tools
+    # P40 through the nvidia runtime. On 2026-12-10 the host's CDI spec
+    # (/var/run/cdi/nvidia.yaml, generated for driver 580.178.04, mode=auto)
+    # still requested the persistenced socket and 580.178 libraries, which
+    # no longer exist, so this reservation could not create a container.
+    # The running container was therefore started with a runc + device-node
+    # fallback (PR #281) and keeps running that way until the host reboots;
+    # a reboot regenerates /var/run/cdi and reloads the matching kernel
+    # module. Post-reboot switch and rollback: docs/operations.md.
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["0"]
+              capabilities: [gpu]
     command:
       - -m
       - ${MAIN_MODEL_FILE:-/root/.cache/huggingface/qwen4-35b-a3b/UD-IQ3_S/Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf}
