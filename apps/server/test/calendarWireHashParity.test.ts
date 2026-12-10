@@ -33,7 +33,10 @@ describe("run-google-readonly.sh wire hash parity", () => {
 
   it("execs the server (systemd signal propagation) and needs no TTY", () => {
     const script = readFileSync(scriptPath, "utf8");
-    expect(script).toMatch(/^\s*exec pnpm start/m);
+    expect(script).toMatch(
+      /^\s*exec node --import tsx "\$COMPANION_DIR\/apps\/server\/src\/supervisor_cli\.ts" start/m,
+    );
+    expect(script).toMatch(/^\s*node apps\/server\/scripts\/build-ui\.mjs$/m);
     expect(script).not.toMatch(/read\s+(-p|-[^\s]*p)/);
   });
 
