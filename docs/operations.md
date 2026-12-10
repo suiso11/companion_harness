@@ -5738,13 +5738,18 @@ rollback: `docker compose --profile p40 stop main` →
    も 580.196.07 で読み直される。`nvidia-smi -L` が通ることを確認する。
 2. `nvidia-persistenced` が止まっていて spec が socket を要求する場合は
    `sudo systemctl start nvidia-persistenced`。
-3. `~/companion_master/ops/llm/apply.sh --yes` で repo の標準 compose を
-   `/srv/llm` へ反映し、`cd /srv/llm && docker compose --profile p40 up -d
-   --force-recreate main` で作り直す。
+3. `git -C ~/companion_master log -1 --format=%h` が `889ffee` 以降
+   （標準 compose を含む）であることを確認してから
+   `~/companion_master/ops/llm/apply.sh --yes` で `/srv/llm` へ反映する。
+   maint の pin (`ghcr.io/ggml-org/llama.cpp@sha256:f88fa8d9…`) がローカルに
+   無いと apply が `No such image` で止まるので、必要なら
+   `docker pull ghcr.io/ggml-org/llama.cpp@sha256:f88fa8d94d872312a4ad117acd490fa997bef81f03f161f0cfe0d74272e5b5bb`。
+   続けて `cd /srv/llm && docker compose --profile p40 up -d --force-recreate main`
+   で作り直す（`main` は profile 指定で、apply.sh の `up -d` は触らない）。
 4. `/v1/models` が `companion-main`、`/lora-adapters` が scale 1.0、生成と
    多言語応答を確認する。
 5. 失敗したら runc 暫定構成へ戻す:
-   `git show 9fd44d5:ops/llm/compose.yaml > /srv/llm/compose.yaml` →
+   `git -C ~/companion_master show 9fd44d5:ops/llm/compose.yaml > /srv/llm/compose.yaml` →
    `docker compose --profile p40 up -d --force-recreate main`
    (9fd44d5 = PR #281 の暫定構成)。
 
