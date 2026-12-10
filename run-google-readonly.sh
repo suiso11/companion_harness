@@ -77,4 +77,7 @@ const doc = {
 process.stdout.write(JSON.stringify(doc));
 ' )"
 cd "$COMPANION_DIR"
-exec pnpm start
+# The supervisor spawns apps/server/src/index.ts directly, so pnpm's
+# prestart UI build never runs; build the served bundle before handing over.
+node apps/server/scripts/build-ui.mjs
+exec node --import tsx "$COMPANION_DIR/apps/server/src/supervisor_cli.ts" start

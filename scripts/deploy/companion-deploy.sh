@@ -176,10 +176,44 @@ TRIAL_LEGACY_MAIN_ENV=0
 TRIAL_OPERATOR_FILE=""
 TRIAL_ENV_FILE=""
 TRIAL_BACKUP_DIR=""
+# Restart the app. A plain `systemctl restart` under the AV07 supervisor
+# sends SIGTERM, which persists an operator stop and leaves the next
+# supervisor held, so ask for a planned restart instead and wait for the
+# child to be REPLACED: /health/live still answers while the old child
+# drains, so the health gate alone cannot prove the restart happened.
+restart_companion() {
+  local sup before after i wait
+  sup="$(pgrep -f "$DEPLOY_DIR/apps/server/src/supervisor_cli.ts start" 2>/dev/null | head -n 1 || true)"
+  if [ -z "$sup" ]; then
+    systemctl --user restart companion.service
+    return
+  fi
+  before="$(pgrep -P "$sup" -f "$DEPLOY_DIR/apps/server/src/index.ts" 2>/dev/null | head -n 1 || true)"
+  if ! pnpm --filter @companion/server supervise restart; then
+    log "supervisor restart request failed"
+    return 1
+  fi
+  wait="${SUPERVISE_RESTART_WAIT_SECS:-40}"
+  i=0
+  while [ "$i" -lt "$wait" ]; do
+    after="$(pgrep -P "$sup" -f "$DEPLOY_DIR/apps/server/src/index.ts" 2>/dev/null | head -n 1 || true)"
+    if [ -n "$after" ] && [ "$after" != "$before" ] \
+      && pnpm --filter @companion/server supervise status 2>/dev/null \
+        | grep -q '^plannedRestart=no$'; then
+      return 0
+    fi
+    sleep 1
+    i=$((i + 1))
+  done
+  log "supervisor planned restart did not complete within ${wait}s"
+  return 1
+}
 rollback() {
   log "rolling back to $PREV"
   git switch --detach "$PREV"
   pnpm install --frozen-lockfile
+  pnpm --filter @companion/server build:ui \
+    || log "UI build failed during rollback; restarting anyway"
   # The new revision's trial profile may already be published; restore the
   # pre-deploy operator.json/autonomy.env pair before restarting the old app so
   # trials never run against the rejected revision.
@@ -198,7 +232,7 @@ rollback() {
     TRIAL_BACKUP_DIR=""
     log "restored the previous trial operator profile before rollback restart"
   fi
-  systemctl --user restart companion.service
+  restart_companion
   log "rollback complete (previous revision restored and restarted)"
   notify_rollback "$TARGET" "health check or restart failed"
 }
@@ -313,10 +347,15 @@ else
   log "trial operator input missing ($TRIAL_OPERATOR_INPUT); skipping trial rebuild"
 fi
 
-# NOTE: `pnpm start` runs the UI build via its prestart hook, so no
-# separate build step is needed here.
+# The supervisor spawns src/index.ts directly, so pnpm's prestart UI build
+# never runs on a planned restart; build the served bundle explicitly.
+if ! pnpm --filter @companion/server build:ui; then
+  log "UI build failed; rolling back"
+  rollback
+  exit 1
+fi
 
-if ! systemctl --user restart companion.service; then
+if ! restart_companion; then
   log "restart failed; rolling back"
   rollback
   exit 1
