@@ -640,6 +640,8 @@ interface ListenerHandle {
   address(): unknown;
   close(callback?: (error?: unknown) => void): void;
   on(event: "error", listener: (error: unknown) => void): void;
+  /** http.Server only: destroy connections a plain close() would wait on. */
+  closeAllConnections?: () => void;
 }
 
 /**
@@ -3914,11 +3916,37 @@ export async function startServer(
         } catch {
           logger.error("server.db_close_failed", { status: safeReason });
         }
+        // SSE/event streams never end on their own, and close() waits for
+        // every active connection (2026-12-10: an open UI stream stalled the
+        // shutdown past the supervisor's planned-restart budget). Idle
+        // keep-alives already close with close() on Node >= 19; destroy the
+        // rest after a short bound so shutdown stays inside that budget.
+        const closeForceMs = 2_000;
         await new Promise<void>((resolveClose) => {
-          try {
-            server.close(() => resolveClose());
-          } catch {
+          let settled = false;
+          const finish = (): void => {
+            if (settled) return;
+            settled = true;
             resolveClose();
+          };
+          const force = setTimeout(() => {
+            logger.warn("server.close_forced", { status: safeReason });
+            try {
+              server.closeAllConnections?.();
+            } catch {
+              // Best effort: resolve below regardless.
+            }
+            finish();
+          }, closeForceMs);
+          force.unref?.();
+          try {
+            server.close(() => {
+              clearTimeout(force);
+              finish();
+            });
+          } catch {
+            clearTimeout(force);
+            finish();
           }
         });
         logger.info("server.stopped", { status: safeReason });

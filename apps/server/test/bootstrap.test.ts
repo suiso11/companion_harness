@@ -12,7 +12,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { createServer } from "node:net";
+import { connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
@@ -200,6 +200,30 @@ describe("bootstrap startup + graceful shutdown", () => {
       if (index >= 0) {
         servers.splice(index, 1);
       }
+    }
+  });
+
+  it("shuts down with an active connection that never finishes its request", async () => {
+    const { env } = tempEnv();
+    const started = await startServer({ env, drainMs: 100 });
+    servers.push(started);
+    const socket = connect({ host: "127.0.0.1", port: started.port });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        socket.once("connect", () => resolve());
+        socket.once("error", reject);
+      });
+      // An unfinished request keeps the connection active; an SSE stream
+      // behaves the same and used to stall close() past the supervisor's
+      // planned-restart budget.
+      socket.write("GET /api/sessions HTTP/1.1\r\nHost: 127.0.0.1\r\n");
+      const startedAt = Date.now();
+      await started.shutdown("test-open-connection");
+      expect(Date.now() - startedAt).toBeLessThan(5_000);
+    } finally {
+      socket.destroy();
+      const index = servers.indexOf(started);
+      if (index >= 0) servers.splice(index, 1);
     }
   });
 
