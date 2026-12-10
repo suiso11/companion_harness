@@ -50,7 +50,13 @@ import {
 
 const STARTUP_READY_TIMEOUT_MS = 30_000;
 const EXTERNAL_POLL_MS = 500;
-const PLANNED_DRAIN_WAIT_MS = SHUTDOWN_DRAIN_MS + 5_000;
+// The child reports `companion-drained` only AFTER its whole graceful
+// shutdown: the SHUTDOWN_DRAIN_MS budget plus connector shutdown, DB close
+// and listener close. That tail took ~13s on the production host
+// (2026-12-10: 23s total), so a 15s wait held every planned restart — and
+// with it every auto-deploy. Keep this at the unit's TimeoutStopSec (30s):
+// a shutdown that still misses it stays a durable HOLD, never a force-kill.
+const PLANNED_DRAIN_WAIT_MS = SHUTDOWN_DRAIN_MS + 20_000;
 
 const USAGE = [
   "Use: supervise start|stop|resume|restart|status|service-print",
