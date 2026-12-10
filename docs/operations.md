@@ -5683,6 +5683,9 @@ Strata primary から切り替えた。Companion は `127.0.0.1:18091`
   `--parallel 2 --kv-unified` / `--reasoning-budget 2048` は据え置き。
 - 実測 (2026-12-10, P40): 初回ロード約 80 秒、decode 約 44 tok/s、
   prefill 約 864 tok/s @3k。LoRA は `/lora-adapters` で scale 1.0 を確認。
+- 日本語 6 プロンプト (thinking ON, T=0.8) の外国語混入は scale 0 で 3/6、
+  scale 1 で 1/6。thinking OFF + T=1.0 では両方に混入が残るため、Companion は
+  thinking を切らないこと。
 
 カットオーバー（再実行する場合）:
 
