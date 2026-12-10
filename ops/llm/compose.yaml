@@ -10,34 +10,72 @@
 # the current model — re-measure them when the GGUF changes.
 services:
   main:
-    # Chat model for Companion (LiteLLM `local-chat`). Source:
-    # huihui-ai/Huihui-Ornith-1.5-35B-A3B-abliterated, GGUF by mradermacher
-    # i1-Q4_K_M (21,713,463,808 bytes). Measured on the P40 (2026-10-22):
-    # 20.8 GiB VRAM @ 16k, decode ~61 tok/s, prefill ~961 tok/s @ 6k;
-    # thinking on/off gives the same decode rate.
+    # Chat model for Companion (profile p40; the Strata primary is stopped
+    # while this runs). Source: Qwen/Qwen4-35B-A3B, Unsloth dynamic quant
+    # UD-IQ3_S (18,288,935,008 + 11,520,258,240 bytes), plus the multilingual
+    # fix LoRA LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA (rank-37 on
+    # output.weight only, 18,527,744 bytes, sha256 b126f7b3…). Arch qwen4exp,
+    # so it needs llama.cpp >= build 13119: pin b11541 knows the arch but not
+    # the `qwen4` pre-tokenizer and dies at "error loading model vocabulary".
+    # The second shard is the per_layer_token_embd table: -ot keeps it in host
+    # RAM, so the P40 holds only ~18.3 GiB of weights. Measured 2026-12-10 on
+    # the P40: decode ~44 tok/s, prefill ~864 tok/s @3k, first load ~80s.
+    # Replaces the dense Huihui-Qwen3.8-27B (11.7 tok/s) with a MoE that reads
+    # ~3B active weights per token.
     # 2026-10-26 P40: 65536 ctx q8_0 KV. Must be >= the pi-orch guest
     # contextWindow (65536) so the guest's own compaction kicks in before
     # llama.cpp rejects the request; 49152 overflowed in a real trial after
     # ~7 turns. Guest needs ~17k tokens of system+tools too, so 16k was out
-    # (rejected at 17,026). At 49152 q8_0 measured GPU0 21.0/24.0 GiB,
-    # prefill ~557 tok/s @20k, decode 59 tok/s short / 32 tok/s @20k.
-    image: ghcr.io/ggml-org/llama.cpp@sha256:f88fa8d94d872312a4ad117acd490fa997bef81f03f161f0cfe0d74272e5b5bb
+    # (rejected at 17,026). At 49152 q8_0 the previous MoE model measured
+    # GPU0 21.0/24.0 GiB, prefill ~557 tok/s @20k, decode 59 tok/s short /
+    # 32 tok/s @20k.
+    # Behind a profile: the P40 is owned by the Strata engine
+    # (127.0.0.1:8091, `qwen3.8-flash-next-q2_0`), so a plain `up -d` must
+    # not start this container or the two fight for the same 24 GiB. Start
+    # it deliberately, after stopping strata:
+    #   docker compose --profile p40 up -d main
+    profiles: ["p40"]
+    image: ghcr.io/ggml-org/llama.cpp@sha256:69767ed034dd325226b3981e1ee5a4a54b74cc7de838b1142afc72eda444c061
     container_name: companion-main
     restart: unless-stopped
     environment:
       LLAMA_API_KEY: ${LLAMA_API_KEY}
     volumes:
       - /srv/models/huggingface:/root/.cache/huggingface
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              device_ids: ["0"]
-              capabilities: [gpu]
+      # Not the nvidia runtime: the 2026-11-18 driver update left user space
+      # 580.196.07 against kernel module 580.178.04, so nvidia-container-cli
+      # fails (NVML mismatch) and its unconditional
+      # /run/nvidia-persistenced/socket mount fails while persistenced is
+      # stopped — every GPU container dies at create time. CUDA itself works
+      # (strata drives /dev/nvidia0), so use runc with the device nodes and
+      # the host's driver user-space libs. Revert to the nvidia runtime once
+      # NVML matches and persistenced runs. These paths resolve at create:
+      # recreate the container after a driver upgrade.
+      - /usr/lib/x86_64-linux-gnu/libcuda.so.1:/usr/lib/x86_64-linux-gnu/libcuda.so.1:ro
+      - /usr/lib/x86_64-linux-gnu/libnvidia-ptxjitcompiler.so.1:/usr/lib/x86_64-linux-gnu/libnvidia-ptxjitcompiler.so.1:ro
+    ports:
+      # Loopback only: Companion's COMPANION_MODEL_JSON points here while the
+      # Strata primary (127.0.0.1:8091) is stopped.
+      - "127.0.0.1:18091:8080"
+    runtime: runc
+    devices:
+      - /dev/nvidia0
+      - /dev/nvidiactl
+      - /dev/nvidia-uvm
+      - /dev/nvidia-uvm-tools
     command:
       - -m
-      - ${MAIN_MODEL_FILE:-/root/.cache/huggingface/huihui-ornith-35b/Huihui-Ornith-1.5-35B-A3B-abliterated.i1-Q4_K_M.gguf}
+      - ${MAIN_MODEL_FILE:-/root/.cache/huggingface/qwen4-35b-a3b/UD-IQ3_S/Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf}
+      - --lora
+      - /root/.cache/huggingface/qwen4-35b-a3b/qwen4-35b-a3b-multilingual-fix.gguf
+      # The 11.5 GiB per_layer_token_embd table is the model's second shard:
+      # it lives in host RAM (mmap + lazy), not in the P40's 24 GiB.
+      - --load-mode
+      - mmap
+      - --lazy-mode
+      - on
+      - -ot
+      - per_layer_token_embd=CPU
       - --host
       - 0.0.0.0
       - --port
@@ -89,7 +127,9 @@ services:
 
   maint:
     # Maintenance LLM for remind (importance / topics / consolidation),
-    # called directly on loopback by remind. Not registered in LiteLLM.
+    # called directly on loopback by remind, and the backend that LiteLLM
+    # exposes as `local-chat` when the Strata primary (127.0.0.1:8091) is
+    # unavailable — a manual switch, not an automatic failover.
     # Shares the pinned llama.cpp build with main.
     image: ghcr.io/ggml-org/llama.cpp@sha256:f88fa8d94d872312a4ad117acd490fa997bef81f03f161f0cfe0d74272e5b5bb
     container_name: companion-maint
@@ -115,7 +155,11 @@ services:
       - --port
       - "8080"
       - -c
-      - "8192"
+      # 8192 rejected real 7-15k companion turns as soon as LiteLLM began
+      # routing `local-chat` here; 32768 matches the Strata primary so the
+      # fallback does not narrow the prompt budget. Measured VRAM after the
+      # change: 6,977 / 16,384 MiB on the P5000.
+      - "32768"
       - -ngl
       - "99"
       - -fa
@@ -147,7 +191,9 @@ services:
       - --port
       - "4000"
     depends_on:
-      main:
+      # `main` is profile-gated and must not be started by a plain `up -d`;
+      # litellm's backend is `maint` now (see litellm_config.yaml).
+      maint:
         condition: service_healthy
 
   searxng:
