@@ -5689,6 +5689,20 @@ Strata primary から切り替えた。Companion は `127.0.0.1:18091`
 
 カットオーバー（再実行する場合）:
 
+`svc` は下のコマンドを companion.service と同じ環境で実行するヘルパー。
+素のシェルでは `. ~/.config/companion/env` が JSON 値の引用を壊して
+`loadServerConfig` が `invalid configuration` で落ちるため、次の形で
+呼ぶ（systemd が EnvironmentFile をサービスと同じ規則で読む）:
+
+```sh
+svc() {
+  systemd-run --user --pipe --wait --collect \
+    -p EnvironmentFile="$HOME/.config/companion/env" \
+    -p WorkingDirectory="$HOME/companion_master" \
+    pnpm --filter @companion/server "$@"
+}
+```
+
 1. `systemctl --user stop strata.service && systemctl --user disable strata.service`
 2. `cd /srv/llm && docker compose --profile p40 up -d main`
 3. `~/.config/companion/env` の `COMPANION_MODEL_JSON` を
@@ -5697,14 +5711,14 @@ Strata primary から切り替えた。Companion は `127.0.0.1:18091`
    凍結しており、食い違うと起動が
    `trial currentModel must match model config` で落ちる）
 4. 試行プロファイルを作り直す:
-   `pnpm --filter @companion/server exec tsx "$PWD/scripts/deploy/build-trial-operator.mts"`
-   （`~/.config/companion/autonomy.env` の `currentModel` が新しい名前に追従する）
+   `cd ~/companion_master && svc exec tsx "$PWD/scripts/deploy/build-trial-operator.mts"`
+   （`~/.config/companion/autonomy.env` の `currentModel` が新しい名前に追従する。
+   `COMPANION_MODEL_JSON` は下の `svc` が EnvironmentFile から渡す）
 5. `~/.config/systemd/user/companion.service.d/strata.conf` の待機 URL を
    18091 に変え、`Wants/After=strata.service` を外す
 6. `systemctl --user daemon-reload && systemctl --user restart companion.service`。
    systemd の SIGTERM は operator stop として永続化されるため、起動後に
-   `pnpm --filter @companion/server supervise resume` が要る（同梱の
-   supervisor 節を参照）
+   `svc supervise resume` が要る（同梱の supervisor 節を参照）
 
 rollback: `docker compose --profile p40 stop main` →
 `systemctl --user enable --now strata.service` →
@@ -5712,7 +5726,7 @@ rollback: `docker compose --profile p40 stop main` →
 `autonomy.env.bak-20261210-pre-qwen4` も戻す（env を戻したうえで
 `build-trial-operator.mts` を再実行してもよい。`currentModel` が
 `local-chat` に戻らないと起動が `trial currentModel must match` で落ちる）。
-`strata.conf` を元に戻して companion を再起動し、`supervise resume` を実行。
+`strata.conf` を元に戻して companion を再起動し、`svc supervise resume` を実行。
 `/srv/llm/.env` は `.env.bak-20261210-pre-qwen4` から戻す。
 
 ホストの GPU コンテナ (2026-12-10): この compose の `main` は標準の
