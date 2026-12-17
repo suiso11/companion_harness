@@ -1,7 +1,3 @@
-<div align="center">
-  <img src="https://readme-typing-svg.demolab.com?font=Fira+Code&size=22&duration=1600&pause=500&color=2F81F7&center=true&vCenter=true&repeat=true&width=420&lines=Companion+Harness&v=3" alt="Typing animation: Companion Harness" />
-</div>
-
 # Companion Harness
 
 **Companion Harness は、ローカル LLM を「交換可能なモデル」として扱い、会話・ツール実行・外部資料の参照・引用・実行状態を durable に管理するローカル AI ハーネスです。**
