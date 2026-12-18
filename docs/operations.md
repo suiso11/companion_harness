@@ -4884,8 +4884,8 @@ claim builds the wire request with `mode: "write"` over the SAME frozen
 `literalPatchPaths` (still bounded by the approved `allowedPaths`). The
 authority and constraint checks then run as `implement`, so deny rules on
 write paths still apply.
-The legacy `/legacy` trial panel is list/approve/expire only: this
-staging form is native-only by design.
+The retired `/legacy` route now returns 404; trials are served by the
+Svelte `/trials` page, where this staging form is native-only by design.
 
 ### Runtime behavior
 
@@ -6546,16 +6546,14 @@ master or a changed guest never leaves a stale digest (trials fail closed).
   refuses a missing DB/session and stores the text as the real visible message
   (bounded 1..32768, trimmed non-empty; no safe-text masking).
 - The history projection carries `kind: "companion_text"` with
-  `selectedRun: null`. Both chat shells (Svelte `/` and legacy `/legacy`)
-  render it as an assistant message, never as a user bubble and never as
-  「応答なし」.
+  `selectedRun: null`. The Svelte chat (`/`) renders it as an assistant
+  message, never as a user bubble and never as 「応答なし」.
 - Live delivery: `GET /api/sessions/:sessionId/companion-messages/stream?after=<turnSeq>`
   serves `event: companion-message` with `id` = Turn seq through the shared
   polled SSE loop (250ms poll, 15s heartbeat, backpressure grace, synchronous
   drain gate, native `Last-Event-ID` replay). The Svelte chat opens it after
   history hydration, seeded at the highest rendered Turn seq, and appends new
-  messages by Turn id; reload rebuilds from history. `/legacy` has no live
-  feed (reload/hydration only).
+  messages by Turn id; reload rebuilds from history.
 - This kind deliberately has NO `user_text` semantics: no Run/retry, no
   autonomy source turn, no memory extraction, no external send. It is in-app
   only.

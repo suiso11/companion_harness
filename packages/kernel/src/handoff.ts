@@ -53,6 +53,7 @@ import {
   IDEMPOTENCY_OPERATIONS,
   isUuidV4,
   requestHash,
+  withImmediateTx,
 } from "./canonical.js";
 import {
   IdempotencyConflictError,
@@ -60,6 +61,11 @@ import {
   RepositoryNotFoundError,
   RepositoryValidationError,
 } from "./errors.js";
+import {
+  readStoredIdempotency,
+  writeStoredIdempotency,
+} from "./kernel_idempotency.js";
+import { withSavepointTx } from "./kernel_tx.js";
 
 /** CAS version mismatch on a handoff mutation (409). */
 export class HandoffVersionConflictError extends KernelStorageError {
@@ -127,81 +133,9 @@ function requireId(id: unknown, what: string): string {
 
 function withImmediate<T>(db: Database.Database, fn: () => T): T {
   if (db.inTransaction) {
-    db.exec("SAVEPOINT av_handoff_nested_tx");
-    try {
-      const out = fn();
-      db.exec("RELEASE av_handoff_nested_tx");
-      return out;
-    } catch (error) {
-      try {
-        db.exec("ROLLBACK TO av_handoff_nested_tx");
-      } catch {
-        // Best effort: the original error carries the failure.
-      }
-      try {
-        db.exec("RELEASE av_handoff_nested_tx");
-      } catch {
-        // Best effort: the original error carries the failure.
-      }
-      throw error;
-    }
+    return withSavepointTx(db, "av_handoff_nested_tx", fn);
   }
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    const out = fn();
-    db.exec("COMMIT");
-    return out;
-  } catch (error) {
-    try {
-      db.exec("ROLLBACK");
-    } catch {
-      // Best effort: the original error carries the failure.
-    }
-    throw error;
-  }
-}
-
-function toStoredResponse(
-  db: Database.Database,
-  scope: string,
-  key: string,
-): {
-  requestHash: string;
-  responseStatus: number;
-  responseBody: unknown;
-} | null {
-  const row = db
-    .prepare(
-      "SELECT request_hash, response_status, response_body FROM api_idempotency WHERE scope = ? AND key = ?",
-    )
-    .get(scope, key) as
-    | { request_hash: string; response_status: number; response_body: string }
-    | undefined;
-  if (row === undefined) {
-    return null;
-  }
-  return {
-    requestHash: row.request_hash,
-    responseStatus: row.response_status,
-    responseBody: parseOrValidation(
-      () => JSON.parse(row.response_body),
-      "stored idempotency body",
-    ),
-  };
-}
-
-function storeIdempotentResponse(
-  db: Database.Database,
-  scope: string,
-  key: string,
-  hash: string,
-  status: number,
-  body: unknown,
-  now: number,
-): void {
-  db.prepare(
-    "INSERT INTO api_idempotency (scope, key, request_hash, response_status, response_body, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-  ).run(scope, key, hash, status, JSON.stringify(body), now);
+  return withImmediateTx(db, fn);
 }
 
 function requireSession(db: Database.Database, sessionId: string): void {
@@ -449,7 +383,7 @@ export function createHandoff(
     },
   );
   return withImmediate(db, () => {
-    const existing = toStoredResponse(db, scope, key);
+    const existing = readStoredIdempotency(db, scope, key);
     if (existing !== null) {
       if (existing.requestHash !== hash) {
         throw new IdempotencyConflictError(scope);
@@ -598,7 +532,7 @@ export function createHandoff(
       throw new RepositoryNotFoundError(`handoff ${id} not found`);
     }
     const body = toHandoffView(row);
-    storeIdempotentResponse(db, scope, key, hash, 201, body, now);
+    writeStoredIdempotency(db, scope, key, hash, 201, body, now);
     return { status: 201, body, replayed: false };
   });
 }
@@ -818,7 +752,7 @@ function mutateHandoff(
     ...hashInput,
   });
   return withImmediate(db, () => {
-    const existing = toStoredResponse(db, scope, key);
+    const existing = readStoredIdempotency(db, scope, key);
     if (existing !== null) {
       if (existing.requestHash !== hash) {
         throw new IdempotencyConflictError(scope);
@@ -832,7 +766,7 @@ function mutateHandoff(
     const row = assertOwnedHandoff(db, session, handoffId);
     casHandoff(row, expectedVersion);
     const out = apply(row, now);
-    storeIdempotentResponse(db, scope, key, hash, out.status, out.body, now);
+    writeStoredIdempotency(db, scope, key, hash, out.status, out.body, now);
     return { ...out, replayed: false };
   });
 }

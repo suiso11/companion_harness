@@ -1,8 +1,7 @@
 <script lang="ts">
-// PR-5 native autonomy page (port of the legacy AutonomyPanel in
-// `apps/server/src/ui/client.ts` ~AutonomyPanel, markup from `ui/page.ts`).
+// PR-5 native autonomy page.
 //
-// Same public API + DOM ids as the legacy panel, so the e2e specs run
+// Same public API + DOM ids as the original panel, so the e2e specs run
 // unchanged. Boundaries preserved exactly:
 // - Session-owned purposes + explicit local tasks + the durable global stop
 //   control (GET/POST /api/autonomy/control with CAS expectedVersion).
@@ -36,6 +35,11 @@ import {
   buildControlBody,
   fetchAutonomyControl,
 } from "./lib/autonomy_control.js";
+import {
+  retryRefreshesControl,
+  revalidateConflictArm,
+  shouldResetConflictArm,
+} from "./lib/autonomy_state.js";
 import {
   BAR_TOTAL_WIDTH,
   buildAutonomyGraphLayout,
@@ -98,25 +102,6 @@ interface PendingCommand {
   endpoint: string;
   key: string;
   body: unknown;
-}
-
-/** Legacy `retryRefreshesControl` (autonomy_state.ts). */
-function retryRefreshesControl(endpoint: string): boolean {
-  return endpoint === AUTONOMY_CONTROL_PATH;
-}
-
-/** Legacy `revalidateConflictArm`: an arm that left the active set is dropped. */
-function revalidateConflictArm(
-  arm: string | null,
-  activeIds: ReadonlySet<string>,
-): string | null {
-  if (arm !== null && !activeIds.has(arm)) return null;
-  return arm;
-}
-
-/** Legacy `shouldResetConflictArm`: a rejected pair resets the dead arm. */
-function shouldResetConflictArm(status: number): boolean {
-  return status === 409;
 }
 
 function formatHistoryEvents(events: unknown, withNote: boolean): string[] {

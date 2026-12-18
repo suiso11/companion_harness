@@ -9,6 +9,8 @@
  * bounds, offset bounds) and does NOT rely on `Date.parse` permissiveness.
  */
 
+import { daysInStrictMonth, strictUtcMs } from "@companion/contracts";
+
 const DATE_ONLY = /^(\d{4})-(\d{2})-(\d{2})$/;
 
 /**
@@ -18,40 +20,7 @@ const DATE_ONLY = /^(\d{4})-(\d{2})-(\d{2})$/;
  */
 const IANA_SHAPE = /^(UTC|[A-Za-z_][A-Za-z0-9_+-]*(\/[A-Za-z0-9_+-]+)+)$/;
 
-function isLeapYear(year: number): boolean {
-  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
-}
-
-export function daysInMonth(year: number, month: number): number {
-  if (month === 2) return isLeapYear(year) ? 29 : 28;
-  if (month === 4 || month === 6 || month === 9 || month === 11) return 30;
-  return 31;
-}
-
-/**
- * Year-safe UTC epoch ms. `Date.UTC` maps years 0..99 to 1900..1999, so for
- * early years the full year/month/day AND the time-of-day are written
- * explicitly on a known epoch. Setting only the year is not enough: 1900 is
- * not a leap year, so `0000-02-29` would be rolled to March 1 before the year
- * was corrected.
- */
-function utcMs(
-  year: number,
-  month: number,
-  day: number,
-  hour: number,
-  minute: number,
-  second: number,
-  ms: number,
-): number {
-  if (year >= 100) {
-    return Date.UTC(year, month - 1, day, hour, minute, second, ms);
-  }
-  const fixed = new Date(0);
-  fixed.setUTCFullYear(year, month - 1, day);
-  fixed.setUTCHours(hour, minute, second, ms);
-  return fixed.getTime();
-}
+export { daysInStrictMonth as daysInMonth };
 
 /** Real all-day DATE (YYYY-MM-DD) to midnight UTC ms, or undefined. */
 export function parseDateOnly(value: string): number | undefined {
@@ -61,8 +30,8 @@ export function parseDateOnly(value: string): number | undefined {
   const month = Number(m[2]);
   const day = Number(m[3]);
   if (month < 1 || month > 12) return undefined;
-  if (day < 1 || day > daysInMonth(year, month)) return undefined;
-  return utcMs(year, month, day, 0, 0, 0, 0);
+  if (day < 1 || day > daysInStrictMonth(year, month)) return undefined;
+  return strictUtcMs(year, month, day, 0, 0, 0, 0);
 }
 
 /**

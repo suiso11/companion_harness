@@ -4,7 +4,7 @@
 // (`notification_cursors`, `notifications`, `notification_acks`,
 // `notification_deadline_schedule`). It uses the caller-provided single
 // better-sqlite3 connection, joins the CALLER's `BEGIN IMMEDIATE`
-// transaction model via own `withImmediate` writes (never opening a nested
+// transaction model via own `withImmediateTx` writes (never opening a nested
 // TX inside them), per-session monotonic `seq`, canonical semantic-state
 // dedup fingerprints, and Zod validation on every JSON boundary — the same
 // conventions as the M0 repository and `shadow.ts` / `autonomy.ts`.
@@ -118,7 +118,7 @@ import {
 } from "@companion/contracts";
 import type Database from "better-sqlite3";
 import { isStrictAutonomyDeadline } from "./autonomy.js";
-import { generateId, isUuidV4 } from "./canonical.js";
+import { generateId, isUuidV4, withImmediateTx } from "./canonical.js";
 import {
   KernelStorageError,
   NotificationKeyConflictError,
@@ -167,22 +167,6 @@ function requireId(id: unknown, what: string): string {
     throw new RepositoryValidationError(`${what} must be a UUID v4`);
   }
   return id as string;
-}
-
-function withImmediate<T>(db: Database.Database, fn: () => T): T {
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    const out = fn();
-    db.exec("COMMIT");
-    return out;
-  } catch (error) {
-    try {
-      db.exec("ROLLBACK");
-    } catch {
-      // Best effort: the original error carries the failure.
-    }
-    throw error;
-  }
 }
 
 function requireSession(db: Database.Database, sessionId: string): void {
@@ -1039,7 +1023,7 @@ export function ingestNotifications(
 ): { ingested: number; skipped: number; latestSeq: number } {
   const session = requireId(sessionId, "sessionId");
   const now = nowMs(options.now);
-  return withImmediate(db, () => {
+  return withImmediateTx(db, () => {
     requireSession(db, session);
     const seqState = { next: readNextSeq(db, session) };
     const shadow = ingestShadowEventsInTx(db, session, seqState, now);
@@ -1333,7 +1317,7 @@ export function ackNotification(
   const session = requireId(sessionId, "sessionId");
   const key = requireKey(options.key);
   const now = nowMs(options.now);
-  return withImmediate(db, () => {
+  return withImmediateTx(db, () => {
     const owned = assertOwnedNotification(db, session, notificationId);
     const existing = db
       .prepare("SELECT * FROM notification_acks WHERE notification_id = ?")
@@ -1412,7 +1396,7 @@ export function buildDeadlineSchedule(
 ): { upserted: number; removed: number; observed: number } {
   const session = requireId(sessionId, "sessionId");
   const now = nowMs(options.now);
-  return withImmediate(db, () => {
+  return withImmediateTx(db, () => {
     requireSession(db, session);
     let upserted = 0;
     let removed = 0;
@@ -1659,7 +1643,7 @@ export function recordDueDeadlines(
     throw new RepositoryValidationError("expectedControlVersion must be >= 1");
   }
   const now = nowMs(options.now);
-  return withImmediate(db, () => {
+  return withImmediateTx(db, () => {
     requireSession(db, session);
     const control = db
       .prepare(
@@ -1878,7 +1862,7 @@ export function recordSystemNotice(
   const level = spec.level;
   const now = nowMs(options.now);
   const fingerprint = systemNoticeFingerprint(subject, level, title, body);
-  return withImmediate(db, () => {
+  return withImmediateTx(db, () => {
     // Idempotency per event key (live bug 2026-10-20): source_id is the
     // event key (e.g. `ops:deploy-fail:<sha8>`). If ANY session already has
     // a row with this source_id, the event was already fanned out — a retry

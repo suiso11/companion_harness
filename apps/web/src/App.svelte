@@ -1,106 +1,58 @@
 <script lang="ts">
+import type { Component } from "svelte";
 import ChatPage from "./ChatPage.svelte";
 import { routeForPath } from "./lib/router.js";
 
 // PR-5 route switch. The server serves this same Svelte shell for `/` and
 // every feature history route (with auth + strict CSP identical), so the
-// route is derived once from `location.pathname`. Chat (`/`) remains the
-// untouched Svelte implementation; feature routes mount their dedicated
-// surface. Navigation uses real anchors (server routes) so a refresh on any
-// page works and the legacy feature client boots against a fresh DOM.
+// route is derived once from `location.pathname`. Chat (`/`) stays the
+// default native Svelte page; feature routes mount their dedicated surface.
+// Navigation uses real anchors (server routes), so a refresh on any page works.
 const pathname = typeof location === "undefined" ? "/" : location.pathname;
 // `/` (and any unknown path) has no feature route; unknown paths 404 server-side.
 const feature = routeForPath(pathname);
 // The desktop pet shell loads this page in a transparent, frameless window:
 // avatar only, no navigation shell.
 const pet = pathname === "/pet" || pathname === "/pet/";
+
+type PageComponent = Component;
+
+// Literal import() calls let Vite code-split each route into its own chunk.
+const PAGE_LOADERS: Record<string, () => Promise<{ default: PageComponent }>> =
+  {
+    "/pet": () => import("./PetPage.svelte"),
+    "/memory": () => import("./MemoryPage.svelte"),
+    "/diary": () => import("./DiaryPage.svelte"),
+    "/tasks": () => import("./AutonomyPage.svelte"),
+    "/notifications": () => import("./NotificationsPage.svelte"),
+    "/learning": () => import("./LearningPage.svelte"),
+    "/proposals": () => import("./ProposalsPage.svelte"),
+    "/trials": () => import("./TrialsPage.svelte"),
+    "/shadow": () => import("./ShadowPage.svelte"),
+    "/handoff": () => import("./HandoffPage.svelte"),
+    "/monitor": () => import("./MonitorPage.svelte"),
+    "/character": () => import("./CharacterPage.svelte"),
+    "/chats": () => import("./ChatsPage.svelte"),
+    "/personas": () => import("./PersonasPage.svelte"),
+    "/settings": () => import("./SettingsPage.svelte"),
+  };
+
+const loadPage = pet
+  ? PAGE_LOADERS["/pet"]
+  : feature === null
+    ? undefined
+    : PAGE_LOADERS[feature.path];
 </script>
 
-{#if pet}
-  {#await import("./PetPage.svelte") then module}
-    <svelte:component this={module.default} />
-  {:catch}
-    <p>ページを読み込めませんでした</p>
-  {/await}
-{:else if feature === null}
+{#if feature === null && !pet}
   <ChatPage />
-{:else if feature.path === "/memory"}
-  {#await import("./MemoryPage.svelte") then module}
-    <svelte:component this={module.default} />
-  {:catch}
-    <p>ページを読み込めませんでした</p>
-  {/await}
-{:else if feature.path === "/diary"}
-  {#await import("./DiaryPage.svelte") then module}
-    <svelte:component this={module.default} day={feature.day} />
-  {:catch}
-    <p>ページを読み込めませんでした</p>
-  {/await}
-{:else if feature.path === "/tasks"}
-  {#await import("./AutonomyPage.svelte") then module}
-    <svelte:component this={module.default} />
-  {:catch}
-    <p>ページを読み込めませんでした</p>
-  {/await}
-{:else if feature.path === "/notifications"}
-  {#await import("./NotificationsPage.svelte") then module}
-    <svelte:component this={module.default} />
-  {:catch}
-    <p>ページを読み込めませんでした</p>
-  {/await}
-{:else if feature.path === "/learning"}
-  {#await import("./LearningPage.svelte") then module}
-    <svelte:component this={module.default} />
-  {:catch}
-    <p>ページを読み込めませんでした</p>
-  {/await}
-{:else if feature.path === "/proposals"}
-  {#await import("./ProposalsPage.svelte") then module}
-    <svelte:component this={module.default} />
-  {:catch}
-    <p>ページを読み込めませんでした</p>
-  {/await}
-{:else if feature.path === "/trials"}
-  {#await import("./TrialsPage.svelte") then module}
-    <svelte:component this={module.default} />
-  {:catch}
-    <p>ページを読み込めませんでした</p>
-  {/await}
-{:else if feature.path === "/shadow"}
-  {#await import("./ShadowPage.svelte") then module}
-    <svelte:component this={module.default} />
-  {:catch}
-    <p>ページを読み込めませんでした</p>
-  {/await}
-{:else if feature.path === "/handoff"}
-  {#await import("./HandoffPage.svelte") then module}
-    <svelte:component this={module.default} />
-  {:catch}
-    <p>ページを読み込めませんでした</p>
-  {/await}
-{:else if feature.path === "/monitor"}
-  {#await import("./MonitorPage.svelte") then module}
-    <svelte:component this={module.default} />
-  {:catch}
-    <p>ページを読み込めませんでした</p>
-  {/await}
-{:else if feature.path === "/character"}
-  {#await import("./CharacterPage.svelte") then module}
-    <svelte:component this={module.default} />
-  {:catch}
-    <p>ページを読み込めませんでした</p>
-  {/await}
-{:else if feature.path === "/chats" || feature.path === "/personas"}
-  {#await (feature.path === "/chats"
-    ? import("./ChatsPage.svelte")
-    : import("./PersonasPage.svelte")) then module}
-    <svelte:component this={module.default} />
-  {:catch}
-    <p>ページを読み込めませんでした</p>
-  {/await}
-{:else if feature.path === "/settings"}
-  {#await import("./SettingsPage.svelte") then module}
-    <svelte:component this={module.default} />
+{:else if loadPage !== undefined}
+  {#await loadPage() then { default: Page }}
+    {#if feature !== null && feature.path === "/diary"}
+      <Page day={feature.day} />
+    {:else}
+      <Page />
+    {/if}
   {:catch}
     <p>ページを読み込めませんでした</p>
   {/await}

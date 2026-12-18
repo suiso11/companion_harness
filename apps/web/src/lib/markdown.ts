@@ -47,9 +47,9 @@ import { gfm } from "micromark-extension-gfm";
 import { visit } from "unist-util-visit";
 
 /** Code-block plumbing: wrapper/header/copy classes + code id attribute. */
-export const CODE_BLOCK_WRAPPER_CLASS = "code-block-wrapper";
+const CODE_BLOCK_WRAPPER_CLASS = "code-block-wrapper";
 export const CODE_COPY_BUTTON_CLASS = "copy-code-btn";
-export const CODE_ID_ATTR = "data-code-id";
+const CODE_ID_ATTR = "data-code-id";
 
 /**
  * Pinned lowlight subset (plan: bash, json, ts/js, python, diff,

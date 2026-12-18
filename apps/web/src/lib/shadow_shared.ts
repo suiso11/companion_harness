@@ -1,8 +1,10 @@
-// Shadow (AV trial deliberation) shared pure state (no DOM): moved from the
-// legacy `apps/server/src/ui/shadow_panel.ts` so the native Svelte ShadowPanel
-// and the legacy DOM panel share ONE guard/label source of truth (no
-// re-implementation divergence). Pure guards + labels only — no HTTP, no
-// document access.
+// Shadow (AV trial deliberation) shared pure state (no DOM): guards and
+// labels for the native Svelte ShadowPanel. Pure guards + labels only — no
+// HTTP, no document access.
+
+import { isRecord, textOf as sharedTextOf } from "./view_shared.js";
+
+export { isRecord };
 
 /** Minimal structural views of the ACTUAL shadow HTTP DTOs. */
 export interface ShadowJobItem {
@@ -16,7 +18,7 @@ export interface ShadowJobItem {
   readonly version: number;
 }
 
-export interface ShadowModelDecision {
+interface ShadowModelDecision {
   readonly decision: string;
   readonly evidenceIds: readonly string[];
   readonly reason: string;
@@ -99,11 +101,7 @@ export const ACTION_KIND_TEXT: Record<string, string> = {
 };
 
 export function textOf(map: Record<string, string>, key: string): string {
-  return map[key] ?? "不明";
-}
-
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
+  return sharedTextOf(map, key, "不明");
 }
 
 export function isJobItem(value: unknown): value is ShadowJobItem {

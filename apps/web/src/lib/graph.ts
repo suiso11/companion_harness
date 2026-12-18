@@ -80,9 +80,9 @@ export interface GraphData {
 }
 
 /**
- * Structural guard for a graph response. Shared by the Svelte feature page
+ * Structural guard for a graph response used by the memory feature page
  * (the production `/memory` route) so malformed rows are dropped rather than
- * rendered as partial nodes/edges. Legacy client has its own copy.
+ * rendered as partial nodes/edges.
  */
 function parseGraphTopics(value: unknown): string[] {
   if (!Array.isArray(value)) {

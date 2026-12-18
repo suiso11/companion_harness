@@ -152,6 +152,7 @@ import {
 import type { Context } from "hono";
 import { Hono } from "hono";
 import { z } from "zod";
+import { effectiveCursor } from "../../web/src/lib/reducer.js";
 import {
   decodeWavBase64,
   MAX_TRANSCRIBE_BODY_BYTES,
@@ -207,13 +208,7 @@ import {
   type TrialCandidateErrorCode,
 } from "./trial_candidate.js";
 import { synthesizeSpeech } from "./tts.js";
-import {
-  renderConversationShell,
-  renderRemoteLogin,
-  renderSvelteShell,
-  STRICT_CSP,
-} from "./ui/page.js";
-import { effectiveCursor } from "./ui/reducer.js";
+import { renderRemoteLogin, renderSvelteShell, STRICT_CSP } from "./ui/page.js";
 import {
   askVision,
   decodeJpegBase64,
@@ -499,12 +494,11 @@ export interface CreateAppDeps {
   now?: () => number;
   /**
    * M3 static UI assets (plan §16.1, §16.7) + PR-1 Svelte chat bundle.
-   * Populated by bootstrap from `dist/assets` (esbuild bundle) and
+   * Populated by bootstrap from `dist/assets` (shared stylesheet) and
    * `dist/svelte` (Vite bundle); tests inject inline. Missing entries
    * serve 404 while the shells keep working.
    */
   assets?: {
-    clientJs?: string;
     clientCss?: string;
     svelteJs?: string;
     svelteCss?: string;
@@ -1192,6 +1186,25 @@ async function readJsonBody(
   }
 }
 
+async function parseJsonBodyFor<S extends z.ZodType>(
+  c: Context,
+  schema: S,
+  maxBytes = MAX_BODY_BYTES,
+): Promise<
+  | { ok: true; data: z.output<S>; bytes: number }
+  | { ok: false; response: Response }
+> {
+  const raw = await readJsonBody(c, maxBytes);
+  if (!raw.ok) {
+    return { ok: false, response: validationError(c) };
+  }
+  const parsed = schema.safeParse(raw.value);
+  if (!parsed.success) {
+    return { ok: false, response: validationError(c) };
+  }
+  return { ok: true, data: parsed.data, bytes: raw.bytes };
+}
+
 /**
  * Strict query gate: unknown keys and duplicated keys are validation
  * errors. Returns first-value mappings for the exact allowed keys so Zod
@@ -1222,6 +1235,22 @@ function strictQuery(
     values[name] = value ?? undefined;
   }
   return { ok: true, values };
+}
+
+function parseQuery<S extends z.ZodType>(
+  c: Context,
+  allowed: readonly string[],
+  schema: S,
+): { ok: true; data: z.output<S> } | { ok: false; response: Response } {
+  const gated = strictQuery(c, allowed);
+  if (!gated.ok) {
+    return { ok: false, response: validationError(c) };
+  }
+  const parsed = schema.safeParse(gated.values);
+  if (!parsed.success) {
+    return { ok: false, response: validationError(c) };
+  }
+  return { ok: true, data: parsed.data };
 }
 
 /** Project one stored AGORA row into the exact browser review contract. */
@@ -1813,7 +1842,7 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
     }
     if (
       (method === "GET" || method === "HEAD") &&
-      (path === "/" || path === "/legacy" || isFeatureUiPath(path))
+      (path === "/" || isFeatureUiPath(path))
     ) {
       await next();
       return;
@@ -1845,13 +1874,9 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
     if (tts === null) {
       return apiError(c, 404, "not_found", "resource not found");
     }
-    const raw = await readJsonBody(c);
-    if (!raw.ok) {
-      return validationError(c);
-    }
-    const parsedBody = PostSpeechRequestSchema.safeParse(raw.value);
-    if (!parsedBody.success) {
-      return validationError(c);
+    const parsedBody = await parseJsonBodyFor(c, PostSpeechRequestSchema);
+    if (!parsedBody.ok) {
+      return parsedBody.response;
     }
     const speech = await synthesizeSpeech(
       tts,
@@ -1875,13 +1900,13 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
     if (asr === null) {
       return apiError(c, 404, "not_found", "resource not found");
     }
-    const raw = await readJsonBody(c, MAX_TRANSCRIBE_BODY_BYTES);
-    if (!raw.ok) {
-      return validationError(c);
-    }
-    const parsedBody = PostTranscribeRequestSchema.safeParse(raw.value);
-    if (!parsedBody.success) {
-      return validationError(c);
+    const parsedBody = await parseJsonBodyFor(
+      c,
+      PostTranscribeRequestSchema,
+      MAX_TRANSCRIBE_BODY_BYTES,
+    );
+    if (!parsedBody.ok) {
+      return parsedBody.response;
     }
     const wav = decodeWavBase64(
       parsedBody.data.audioBase64,
@@ -1906,13 +1931,13 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
     if (vision === null) {
       return apiError(c, 404, "not_found", "resource not found");
     }
-    const raw = await readJsonBody(c, MAX_VISION_BODY_BYTES);
-    if (!raw.ok) {
-      return validationError(c);
-    }
-    const parsedBody = PostVisionRequestSchema.safeParse(raw.value);
-    if (!parsedBody.success) {
-      return validationError(c);
+    const parsedBody = await parseJsonBodyFor(
+      c,
+      PostVisionRequestSchema,
+      MAX_VISION_BODY_BYTES,
+    );
+    if (!parsedBody.ok) {
+      return parsedBody.response;
     }
     const jpeg = decodeJpegBase64(parsedBody.data.imageBase64);
     if (jpeg === null) {
@@ -2245,13 +2270,9 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
   // Bounded, human-readable session list for the chat selector. Titles and
   // previews are derived from stored turns; no read/ack state is invented.
   app.get("/api/sessions", (c) => {
-    const gated = strictQuery(c, ["limit"]);
-    if (!gated.ok) {
-      return validationError(c);
-    }
-    const parsed = SessionsListQuerySchema.safeParse(gated.values);
-    if (!parsed.success) {
-      return validationError(c);
+    const parsed = parseQuery(c, ["limit"], SessionsListQuerySchema);
+    if (!parsed.ok) {
+      return parsed.response;
     }
     try {
       return c.json(repo.listSessions({ limit: parsed.data.limit }), 200);
@@ -2290,12 +2311,9 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
     if ("response" in keyed) {
       return keyed.response;
     }
-    const raw = await readJsonBody(c);
-    if (!raw.ok) {
-      return validationError(c);
-    }
-    if (CreateSessionRequestSchema.safeParse(raw.value).success !== true) {
-      return validationError(c);
+    const parsed = await parseJsonBodyFor(c, CreateSessionRequestSchema);
+    if (!parsed.ok) {
+      return parsed.response;
     }
     try {
       const out = repo.createSession({ key: keyed.key, now: now() });
@@ -2324,13 +2342,9 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
     if ("response" in keyed) {
       return keyed.response;
     }
-    const raw = await readJsonBody(c);
-    if (!raw.ok) {
-      return validationError(c);
-    }
-    const parsedBody = PostMessageRequestSchema.safeParse(raw.value);
-    if (!parsedBody.success) {
-      return validationError(c);
+    const parsedBody = await parseJsonBodyFor(c, PostMessageRequestSchema);
+    if (!parsedBody.ok) {
+      return parsedBody.response;
     }
     // Draining admission re-check immediately before queueing (no await
     // between here and repo.postMessage, so a drain that begins mid-flight
@@ -2365,7 +2379,7 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
         sessionId: session.id,
         turnId: body.turnId,
         status: out.status,
-        bytes: raw.bytes,
+        bytes: parsedBody.bytes,
         durationMs: Math.max(now() - started, 0),
       });
       return c.json(body, out.status as 202);
@@ -2392,12 +2406,9 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
     if ("response" in keyed) {
       return keyed.response;
     }
-    const raw = await readJsonBody(c);
-    if (!raw.ok) {
-      return validationError(c);
-    }
-    if (PostRetryRequestSchema.safeParse(raw.value).success !== true) {
-      return validationError(c);
+    const parsed = await parseJsonBodyFor(c, PostRetryRequestSchema);
+    if (!parsed.ok) {
+      return parsed.response;
     }
     // Draining admission re-check immediately before queueing (no await
     // between here and repo.postRetry, so a drain that begins mid-flight
@@ -2447,13 +2458,9 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
     if ("response" in run) {
       return run.response;
     }
-    const raw = await readJsonBody(c);
-    if (!raw.ok) {
-      return validationError(c);
-    }
-    // Strict cancel body: exactly {} (reject arrays/scalars/unknown keys).
-    if (CancelRunRequestSchema.safeParse(raw.value).success !== true) {
-      return validationError(c);
+    const parsed = await parseJsonBodyFor(c, CancelRunRequestSchema);
+    if (!parsed.ok) {
+      return parsed.response;
     }
     try {
       // Engine.cancel commits the DB transition first, then aborts (§11.3).
@@ -2512,13 +2519,12 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
       if ("response" in keyed) {
         return keyed.response;
       }
-      const raw = await readJsonBody(c);
-      if (!raw.ok) {
-        return validationError(c);
-      }
-      const parsedBody = ProposalApproveRequestSchema.safeParse(raw.value);
-      if (!parsedBody.success) {
-        return validationError(c);
+      const parsedBody = await parseJsonBodyFor(
+        c,
+        ProposalApproveRequestSchema,
+      );
+      if (!parsedBody.ok) {
+        return parsedBody.response;
       }
       // Per-tool disabled composition: resolve the proposal FIRST
       // (ownership-safe bounded read, no mutation), then admit ONLY the
@@ -2588,7 +2594,7 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
           sessionId: session.id,
           proposalId: proposal.id,
           status: out.status,
-          bytes: raw.bytes,
+          bytes: parsedBody.bytes,
           durationMs: Math.max(now() - started, 0),
         });
         return c.json(body, out.status as 202);
@@ -2642,13 +2648,9 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
         // Keyless route: carrying a key is not this route's invention.
         return validationError(c, "idempotency-key is not used for reject");
       }
-      const raw = await readJsonBody(c);
-      if (!raw.ok) {
-        return validationError(c);
-      }
-      const parsedBody = ProposalRejectRequestSchema.safeParse(raw.value);
-      if (!parsedBody.success) {
-        return validationError(c);
+      const parsedBody = await parseJsonBodyFor(c, ProposalRejectRequestSchema);
+      if (!parsedBody.ok) {
+        return parsedBody.response;
       }
       try {
         const out = repo.rejectProposal(
@@ -2662,7 +2664,7 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
           sessionId: session.id,
           proposalId: proposal.id,
           status: out.status,
-          bytes: raw.bytes,
+          bytes: parsedBody.bytes,
           durationMs: Math.max(now() - started, 0),
         });
         return c.json(body, 200);
@@ -2731,10 +2733,8 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
       if ("response" in session) return session.response;
       const proposal = requireUuid(c, c.req.param("proposalId"), "proposalId");
       if ("response" in proposal) return proposal.response;
-      const raw = await readJsonBody(c);
-      if (!raw.ok) return validationError(c);
-      const parsed = AgoraHttpDecisionRequestSchema.safeParse(raw.value);
-      if (!parsed.success) return validationError(c);
+      const parsed = await parseJsonBodyFor(c, AgoraHttpDecisionRequestSchema);
+      if (!parsed.ok) return parsed.response;
       try {
         repo.getSession(session.id);
         const row = agora.approveForSession(
@@ -2770,10 +2770,8 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
       if ("response" in session) return session.response;
       const proposal = requireUuid(c, c.req.param("proposalId"), "proposalId");
       if ("response" in proposal) return proposal.response;
-      const raw = await readJsonBody(c);
-      if (!raw.ok) return validationError(c);
-      const parsed = AgoraHttpDecisionRequestSchema.safeParse(raw.value);
-      if (!parsed.success) return validationError(c);
+      const parsed = await parseJsonBodyFor(c, AgoraHttpDecisionRequestSchema);
+      if (!parsed.ok) return parsed.response;
       try {
         repo.getSession(session.id);
         const row = agora.rejectForSession(
@@ -2810,10 +2808,8 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
       if ("response" in session) return session.response;
       const proposal = requireUuid(c, c.req.param("proposalId"), "proposalId");
       if ("response" in proposal) return proposal.response;
-      const raw = await readJsonBody(c);
-      if (!raw.ok) return validationError(c);
-      const parsed = AgoraHttpSendRequestSchema.safeParse(raw.value);
-      if (!parsed.success) return validationError(c);
+      const parsed = await parseJsonBodyFor(c, AgoraHttpSendRequestSchema);
+      if (!parsed.ok) return parsed.response;
       // No idempotency replay exists for a send; during drain refuse the new
       // external write with the standard 503/Retry-After.
       if (draining) return shuttingDown(c);
@@ -2880,16 +2876,13 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
     if ("response" in session) {
       return session.response;
     }
-    const gated = strictQuery(c, ["beforePosition", "limit"]);
-    if (!gated.ok) {
-      return validationError(c);
-    }
-    const parsed = HistoryQuerySchema.safeParse({
-      beforePosition: gated.values.beforePosition,
-      limit: gated.values.limit,
-    });
-    if (!parsed.success) {
-      return validationError(c);
+    const parsed = parseQuery(
+      c,
+      ["beforePosition", "limit"],
+      HistoryQuerySchema,
+    );
+    if (!parsed.ok) {
+      return parsed.response;
     }
     try {
       const historyQuery: { beforePosition?: number; limit?: number } = {
@@ -2916,16 +2909,9 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
     if ("response" in run) {
       return run.response;
     }
-    const gatedEvents = strictQuery(c, ["after", "limit"]);
-    if (!gatedEvents.ok) {
-      return validationError(c);
-    }
-    const parsed = EventsQuerySchema.safeParse({
-      after: gatedEvents.values.after,
-      limit: gatedEvents.values.limit,
-    });
-    if (!parsed.success) {
-      return validationError(c);
+    const parsed = parseQuery(c, ["after", "limit"], EventsQuerySchema);
+    if (!parsed.ok) {
+      return parsed.response;
     }
     try {
       const body = repo.getEvents(session.id, run.id, {
@@ -3028,15 +3014,9 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
     if ("response" in key) {
       return key.response;
     }
-    const gatedScope = strictQuery(c, ["scope"]);
-    if (!gatedScope.ok) {
-      return validationError(c);
-    }
-    const parsedQuery = IdempotencyLookupQuerySchema.safeParse({
-      scope: gatedScope.values.scope,
-    });
-    if (!parsedQuery.success) {
-      return validationError(c);
+    const parsedQuery = parseQuery(c, ["scope"], IdempotencyLookupQuerySchema);
+    if (!parsedQuery.ok) {
+      return parsedQuery.response;
     }
     // sessions:create lookups require the path session to exist first,
     // even when nothing is stored (fail closed on ghost sessions).
@@ -3071,7 +3051,7 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
 
   /* ---------------- M3 conversation UI + SSE (§16) ---------------- */
   // SSR shell (Hono JSX, §16.1) with the strict CSP (§16.7 exact). The shell
-  // references only the self-hosted esbuild bundle; no inline scripts.
+  // references only the self-hosted Svelte bundle; no inline scripts.
 
   app.get("/", (c) => {
     if (!strictQuery(c, []).ok) {
@@ -3087,21 +3067,8 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
     if (remote !== null && !hasSession(c)) {
       return c.html(renderRemoteLogin().toString(), 200);
     }
-    // PR-1 cutover: the Svelte chat shell is the default route; the
-    // vanilla shell stays reachable at `/legacy` until PR-6.
+    // PR-1 cutover: the Svelte chat shell is the default route.
     return c.html(renderSvelteShell().toString(), 200);
-  });
-
-  app.get("/legacy", (c) => {
-    if (!strictQuery(c, []).ok) {
-      return validationError(c);
-    }
-    c.header("Content-Security-Policy", STRICT_CSP);
-    c.header("cache-control", "no-store");
-    if (remote !== null && !hasSession(c)) {
-      return c.html(renderRemoteLogin().toString(), 200);
-    }
-    return c.html(renderConversationShell().toString(), 200);
   });
 
   // PR-5 feature pages: same Svelte shell/auth as `/`. The client mounts the
@@ -3131,18 +3098,6 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
   app.get("/diary/:day", diaryDayShellHandler);
   app.get("/diary/:day/", diaryDayShellHandler);
 
-  app.get("/assets/client.js", (c) => {
-    if (!strictQuery(c, []).ok) {
-      return validationError(c);
-    }
-    if (assets.clientJs === undefined) {
-      return apiError(c, 404, "not_found", "resource not found");
-    }
-    c.header("content-type", "text/javascript; charset=utf-8");
-    c.header("cache-control", "no-cache");
-    return c.body(assets.clientJs, 200);
-  });
-
   app.get("/assets/svelte-app.js", (c) => {
     if (!strictQuery(c, []).ok) {
       return validationError(c);
@@ -3167,8 +3122,8 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
     return c.body(assets.svelteCss, 200);
   });
 
-  // The shared stylesheet (used by the legacy shell AND the remote login
-  // form) is a fixed name, so it MUST be registered before the dynamic
+  // The shared stylesheet (used by the remote login form) is a fixed name,
+  // so it MUST be registered before the dynamic
   // `/assets/:chunk` route below — otherwise the param route shadows it and
   // fails its `svelte-app-*.js` name check with a 404.
   app.get("/assets/client.css", (c) => {
@@ -3605,13 +3560,13 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
     if ("response" in session) {
       return session.response;
     }
-    const query = strictQuery(c, ["includeRetired", "runId"]);
-    if (!query.ok) {
-      return validationError(c);
-    }
-    const parsed = MemoryGraphGlobalQuerySchema.safeParse(query.values);
-    if (!parsed.success) {
-      return validationError(c);
+    const parsed = parseQuery(
+      c,
+      ["includeRetired", "runId"],
+      MemoryGraphGlobalQuerySchema,
+    );
+    if (!parsed.ok) {
+      return parsed.response;
     }
     const owned =
       parsed.data.runId === undefined
@@ -3656,13 +3611,13 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
     if ("response" in session) {
       return session.response;
     }
-    const query = strictQuery(c, ["searchId", "handle", "depth", "runId"]);
-    if (!query.ok) {
-      return validationError(c);
-    }
-    const parsed = MemoryGraphLocalQuerySchema.safeParse(query.values);
-    if (!parsed.success) {
-      return validationError(c);
+    const parsed = parseQuery(
+      c,
+      ["searchId", "handle", "depth", "runId"],
+      MemoryGraphLocalQuerySchema,
+    );
+    if (!parsed.ok) {
+      return parsed.response;
     }
     const owned =
       parsed.data.runId === undefined
@@ -3711,13 +3666,13 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
     if ("response" in session) {
       return session.response;
     }
-    const query = strictQuery(c, ["limit", "cursor"]);
-    if (!query.ok) {
-      return validationError(c);
-    }
-    const parsed = MemoryEpisodesQuerySchema.safeParse(query.values);
-    if (!parsed.success) {
-      return validationError(c);
+    const parsed = parseQuery(
+      c,
+      ["limit", "cursor"],
+      MemoryEpisodesQuerySchema,
+    );
+    if (!parsed.ok) {
+      return parsed.response;
     }
     const limit = episodeLimit(parsed.data.limit, 20);
     if (limit === null) {
@@ -3755,13 +3710,13 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
     if ("response" in session) {
       return session.response;
     }
-    const query = strictQuery(c, ["episodeKey", "limit", "cursor"]);
-    if (!query.ok) {
-      return validationError(c);
-    }
-    const parsed = MemoryEpisodeWindowsQuerySchema.safeParse(query.values);
-    if (!parsed.success) {
-      return validationError(c);
+    const parsed = parseQuery(
+      c,
+      ["episodeKey", "limit", "cursor"],
+      MemoryEpisodeWindowsQuerySchema,
+    );
+    if (!parsed.ok) {
+      return parsed.response;
     }
     const limit = episodeLimit(parsed.data.limit, 50);
     if (limit === null) {
@@ -3802,13 +3757,9 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
     if ("response" in session) {
       return session.response;
     }
-    const raw = await readJsonBody(c);
-    if (!raw.ok) {
-      return validationError(c);
-    }
-    const parsed = MemorySearchRequestSchema.safeParse(raw.value);
-    if (!parsed.success) {
-      return validationError(c);
+    const parsed = await parseJsonBodyFor(c, MemorySearchRequestSchema);
+    if (!parsed.ok) {
+      return parsed.response;
     }
     const runId = parsed.data.runId ?? null;
     if (runId !== null) {
@@ -3991,13 +3942,9 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
     if ("response" in keyed) {
       return keyed.response;
     }
-    const raw = await readJsonBody(c);
-    if (!raw.ok) {
-      return validationError(c);
-    }
-    const parsed = MemoryMutationRequestSchema.safeParse(raw.value);
-    if (!parsed.success) {
-      return validationError(c);
+    const parsed = await parseJsonBodyFor(c, MemoryMutationRequestSchema);
+    if (!parsed.ok) {
+      return parsed.response;
     }
     if (
       parsed.data.kind === "record.correct" &&
@@ -4241,13 +4188,9 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
     if (!strictQuery(c, []).ok) {
       return validationError(c);
     }
-    const raw = await readJsonBody(c);
-    if (!raw.ok) {
-      return validationError(c);
-    }
-    const parsed = ReferenceContextPutRequestSchema.safeParse(raw.value);
-    if (!parsed.success) {
-      return validationError(c);
+    const parsed = await parseJsonBodyFor(c, ReferenceContextPutRequestSchema);
+    if (!parsed.ok) {
+      return parsed.response;
     }
     try {
       const body = ReferenceContextPutResponseSchema.parse(
@@ -4284,18 +4227,15 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
     if (!strictQuery(c, []).ok) {
       return validationError(c);
     }
-    const raw = await readJsonBody(c);
-    if (!raw.ok) {
-      return validationError(c);
-    }
-    if (PurposeCreateRequestSchema.safeParse(raw.value).success !== true) {
-      return validationError(c);
+    const parsed = await parseJsonBodyFor(c, PurposeCreateRequestSchema);
+    if (!parsed.ok) {
+      return parsed.response;
     }
     if (draining) {
       return shuttingDown(c);
     }
     try {
-      const out = repo.createAutonomyPurpose(session.id, raw.value, {
+      const out = repo.createAutonomyPurpose(session.id, parsed.data, {
         key: keyed.key,
         now: now(),
       });
@@ -4362,20 +4302,13 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
     if ("response" in purpose) {
       return purpose.response;
     }
-    const query = strictQuery(c, ["afterSeq", "limit"]);
-    if (!query.ok) {
-      return validationError(c);
-    }
-    const parsed = AutonomyHistoryQuerySchema.safeParse({
-      ...(query.values.afterSeq !== undefined
-        ? { afterSeq: query.values.afterSeq }
-        : {}),
-      ...(query.values.limit !== undefined
-        ? { limit: query.values.limit }
-        : {}),
-    });
-    if (parsed.success !== true) {
-      return validationError(c);
+    const parsed = parseQuery(
+      c,
+      ["afterSeq", "limit"],
+      AutonomyHistoryQuerySchema,
+    );
+    if (!parsed.ok) {
+      return parsed.response;
     }
     try {
       return c.json(
@@ -4460,12 +4393,9 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
     if (!strictQuery(c, []).ok) {
       return validationError(c);
     }
-    const raw = await readJsonBody(c);
-    if (!raw.ok) {
-      return validationError(c);
-    }
-    if (PurposeTransitionRequestSchema.safeParse(raw.value).success !== true) {
-      return validationError(c);
+    const parsed = await parseJsonBodyFor(c, PurposeTransitionRequestSchema);
+    if (!parsed.ok) {
+      return parsed.response;
     }
     if (draining) {
       return shuttingDown(c);
@@ -4474,7 +4404,7 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
       const out = repo.revokeAutonomyPurpose(
         session.id,
         purpose.id,
-        raw.value,
+        parsed.data,
         { key: keyed.key, now: now() },
       );
       logger.info("http.autonomy.purposes.revoke", {
@@ -4508,14 +4438,9 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
       if (!strictQuery(c, []).ok) {
         return validationError(c);
       }
-      const raw = await readJsonBody(c);
-      if (!raw.ok) {
-        return validationError(c);
-      }
-      if (
-        PurposeTransitionRequestSchema.safeParse(raw.value).success !== true
-      ) {
-        return validationError(c);
+      const parsed = await parseJsonBodyFor(c, PurposeTransitionRequestSchema);
+      if (!parsed.ok) {
+        return parsed.response;
       }
       if (draining) {
         return shuttingDown(c);
@@ -4524,7 +4449,7 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
         const out = repo.achieveAutonomyPurpose(
           session.id,
           purpose.id,
-          raw.value,
+          parsed.data,
           { key: keyed.key, now: now() },
         );
         logger.info("http.autonomy.purposes.achieve", {
@@ -4561,21 +4486,20 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
     if (!strictQuery(c, []).ok) {
       return validationError(c);
     }
-    const raw = await readJsonBody(c);
-    if (!raw.ok) {
-      return validationError(c);
-    }
-    if (PurposeTransitionRequestSchema.safeParse(raw.value).success !== true) {
-      return validationError(c);
+    const parsed = await parseJsonBodyFor(c, PurposeTransitionRequestSchema);
+    if (!parsed.ok) {
+      return parsed.response;
     }
     if (draining) {
       return shuttingDown(c);
     }
     try {
-      const out = repo.confirmAutonomyPurpose(session.id, goal.id, raw.value, {
-        key: keyed.key,
-        now: now(),
-      });
+      const out = repo.confirmAutonomyPurpose(
+        session.id,
+        goal.id,
+        parsed.data,
+        { key: keyed.key, now: now() },
+      );
       logger.info("http.autonomy.goals.confirm", {
         sessionId: session.id,
         status: out.status,
@@ -4620,20 +4544,18 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
     if (!strictQuery(c, []).ok) {
       return validationError(c);
     }
-    const raw = await readJsonBody(c);
-    if (!raw.ok) {
-      return validationError(c);
-    }
-    if (
-      PurposeConflictRecordRequestSchema.safeParse(raw.value).success !== true
-    ) {
-      return validationError(c);
+    const parsed = await parseJsonBodyFor(
+      c,
+      PurposeConflictRecordRequestSchema,
+    );
+    if (!parsed.ok) {
+      return parsed.response;
     }
     if (draining) {
       return shuttingDown(c);
     }
     try {
-      const out = repo.recordAutonomyPurposeConflict(session.id, raw.value, {
+      const out = repo.recordAutonomyPurposeConflict(session.id, parsed.data, {
         key: keyed.key,
         now: now(),
       });
@@ -4662,18 +4584,15 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
     if (!strictQuery(c, []).ok) {
       return validationError(c);
     }
-    const raw = await readJsonBody(c);
-    if (!raw.ok) {
-      return validationError(c);
-    }
-    if (TaskCreateRequestSchema.safeParse(raw.value).success !== true) {
-      return validationError(c);
+    const parsed = await parseJsonBodyFor(c, TaskCreateRequestSchema);
+    if (!parsed.ok) {
+      return parsed.response;
     }
     if (draining) {
       return shuttingDown(c);
     }
     try {
-      const out = repo.createAutonomyTask(session.id, raw.value, {
+      const out = repo.createAutonomyTask(session.id, parsed.data, {
         key: keyed.key,
         now: now(),
       });
@@ -4694,21 +4613,13 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
     if ("response" in session) {
       return session.response;
     }
-    const query = strictQuery(c, ["limit", "status", "kind"]);
-    if (!query.ok) {
-      return validationError(c);
-    }
-    const parsed = AutonomyTaskListQuerySchema.safeParse({
-      ...(query.values.limit !== undefined
-        ? { limit: query.values.limit }
-        : {}),
-      ...(query.values.status !== undefined
-        ? { status: query.values.status }
-        : {}),
-      ...(query.values.kind !== undefined ? { kind: query.values.kind } : {}),
-    });
-    if (!parsed.success) {
-      return validationError(c);
+    const parsed = parseQuery(
+      c,
+      ["limit", "status", "kind"],
+      AutonomyTaskListQuerySchema,
+    );
+    if (!parsed.ok) {
+      return parsed.response;
     }
     try {
       return c.json(repo.listAutonomyTasks(session.id, parsed.data), 200);
@@ -4745,20 +4656,13 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
     if ("response" in task) {
       return task.response;
     }
-    const query = strictQuery(c, ["afterSeq", "limit"]);
-    if (!query.ok) {
-      return validationError(c);
-    }
-    const parsed = AutonomyHistoryQuerySchema.safeParse({
-      ...(query.values.afterSeq !== undefined
-        ? { afterSeq: query.values.afterSeq }
-        : {}),
-      ...(query.values.limit !== undefined
-        ? { limit: query.values.limit }
-        : {}),
-    });
-    if (parsed.success !== true) {
-      return validationError(c);
+    const parsed = parseQuery(
+      c,
+      ["afterSeq", "limit"],
+      AutonomyHistoryQuerySchema,
+    );
+    if (!parsed.ok) {
+      return parsed.response;
     }
     try {
       return c.json(
@@ -4803,12 +4707,9 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
       if (!strictQuery(c, []).ok) {
         return validationError(c);
       }
-      const raw = await readJsonBody(c);
-      if (!raw.ok) {
-        return validationError(c);
-      }
-      if (schema.safeParse(raw.value).success !== true) {
-        return validationError(c);
+      const parsed = await parseJsonBodyFor(c, schema);
+      if (!parsed.ok) {
+        return parsed.response;
       }
       if (draining) {
         return shuttingDown(c);
@@ -4817,27 +4718,27 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
         const options = { key: keyed.key, now: now() };
         const out =
           op === "start"
-            ? repo.startAutonomyTask(session.id, task.id, raw.value, options)
+            ? repo.startAutonomyTask(session.id, task.id, parsed.data, options)
             : op === "hold"
-              ? repo.holdAutonomyTask(session.id, task.id, raw.value, options)
+              ? repo.holdAutonomyTask(session.id, task.id, parsed.data, options)
               : op === "resume"
                 ? repo.resumeAutonomyTask(
                     session.id,
                     task.id,
-                    raw.value,
+                    parsed.data,
                     options,
                   )
                 : op === "complete"
                   ? repo.completeAutonomyTask(
                       session.id,
                       task.id,
-                      raw.value,
+                      parsed.data,
                       options,
                     )
                   : repo.cancelAutonomyTask(
                       session.id,
                       task.id,
-                      raw.value,
+                      parsed.data,
                       options,
                     );
         logger.info("http.autonomy.tasks.transition", {
@@ -4959,15 +4860,12 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
       if (!strictQuery(c, []).ok) {
         return validationError(c);
       }
-      const raw = await readJsonBody(c);
-      if (!raw.ok) {
-        return validationError(c);
-      }
-      if (
-        ConversationProposalAcceptRequestSchema.safeParse(raw.value).success !==
-        true
-      ) {
-        return validationError(c);
+      const parsed = await parseJsonBodyFor(
+        c,
+        ConversationProposalAcceptRequestSchema,
+      );
+      if (!parsed.ok) {
+        return parsed.response;
       }
       if (draining) {
         return shuttingDown(c);
@@ -4976,7 +4874,7 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
         const out = repo.acceptConversationProposal(
           session.id,
           proposal.id,
-          raw.value,
+          parsed.data,
           { key: keyed.key, now: now() },
         );
         logger.info("http.proposals.conversation.accept", {
@@ -5011,15 +4909,12 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
       if (!strictQuery(c, []).ok) {
         return validationError(c);
       }
-      const raw = await readJsonBody(c);
-      if (!raw.ok) {
-        return validationError(c);
-      }
-      if (
-        ConversationProposalRejectRequestSchema.safeParse(raw.value).success !==
-        true
-      ) {
-        return validationError(c);
+      const parsed = await parseJsonBodyFor(
+        c,
+        ConversationProposalRejectRequestSchema,
+      );
+      if (!parsed.ok) {
+        return parsed.response;
       }
       if (draining) {
         return shuttingDown(c);
@@ -5028,7 +4923,7 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
         const out = repo.rejectConversationProposal(
           session.id,
           proposal.id,
-          raw.value,
+          parsed.data,
           { key: keyed.key, now: now() },
         );
         logger.info("http.proposals.conversation.reject", {
@@ -5107,21 +5002,18 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
     if (!strictQuery(c, []).ok) {
       return validationError(c);
     }
-    const raw = await readJsonBody(c);
-    if (!raw.ok) {
-      return validationError(c);
-    }
-    if (
-      LearningHypothesisCreateRequestSchema.safeParse(raw.value).success !==
-      true
-    ) {
-      return validationError(c);
+    const parsed = await parseJsonBodyFor(
+      c,
+      LearningHypothesisCreateRequestSchema,
+    );
+    if (!parsed.ok) {
+      return parsed.response;
     }
     if (draining) {
       return shuttingDown(c);
     }
     try {
-      const out = repo.createLearningHypothesis(session.id, raw.value, {
+      const out = repo.createLearningHypothesis(session.id, parsed.data, {
         key: keyed.key,
         now: now(),
       });
@@ -5230,24 +5122,21 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
         if (!strictQuery(c, []).ok) {
           return validationError(c);
         }
-        const raw = await readJsonBody(c);
-        if (!raw.ok) {
-          return validationError(c);
-        }
         const schema =
           schemaName === "transition"
             ? LearningHypothesisTransitionRequestSchema
             : schemaName === "evidence"
               ? LearningEvidenceAttachRequestSchema
               : LearningHypothesisDecisionRequestSchema;
-        if (schema.safeParse(raw.value).success !== true) {
-          return validationError(c);
+        const parsed = await parseJsonBodyFor(c, schema);
+        if (!parsed.ok) {
+          return parsed.response;
         }
         if (draining) {
           return shuttingDown(c);
         }
         try {
-          const out = apply(session.id, hypothesis.id, raw.value, {
+          const out = apply(session.id, hypothesis.id, parsed.data, {
             key: keyed.key,
             now: now(),
           });
@@ -5354,18 +5243,15 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
     if (!strictQuery(c, []).ok) {
       return validationError(c);
     }
-    const raw = await readJsonBody(c);
-    if (!raw.ok) {
-      return validationError(c);
-    }
-    if (HandoffCreateRequestSchema.safeParse(raw.value).success !== true) {
-      return validationError(c);
+    const parsed = await parseJsonBodyFor(c, HandoffCreateRequestSchema);
+    if (!parsed.ok) {
+      return parsed.response;
     }
     if (draining) {
       return shuttingDown(c);
     }
     try {
-      const out = repo.createHandoff(session.id, raw.value, {
+      const out = repo.createHandoff(session.id, parsed.data, {
         key: keyed.key,
         now: now(),
       });
@@ -5489,10 +5375,6 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
         if (!strictQuery(c, []).ok) {
           return validationError(c);
         }
-        const raw = await readJsonBody(c);
-        if (!raw.ok) {
-          return validationError(c);
-        }
         const schema =
           schemaName === "dispatch"
             ? HandoffDispatchRequestSchema
@@ -5503,14 +5385,15 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
                 : schemaName === "attempt"
                   ? HandoffAttemptRequestSchema
                   : HandoffTransitionRequestSchema;
-        if (schema.safeParse(raw.value).success !== true) {
-          return validationError(c);
+        const parsed = await parseJsonBodyFor(c, schema);
+        if (!parsed.ok) {
+          return parsed.response;
         }
         if (draining) {
           return shuttingDown(c);
         }
         try {
-          const out = apply(session.id, handoff.id, raw.value, {
+          const out = apply(session.id, handoff.id, parsed.data, {
             key: keyed.key,
             now: now(),
           });
@@ -5604,18 +5487,15 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
     if (!strictQuery(c, []).ok) {
       return validationError(c);
     }
-    const raw = await readJsonBody(c);
-    if (!raw.ok) {
-      return validationError(c);
-    }
-    if (AutonomyControlSetRequestSchema.safeParse(raw.value).success !== true) {
-      return validationError(c);
+    const parsed = await parseJsonBodyFor(c, AutonomyControlSetRequestSchema);
+    if (!parsed.ok) {
+      return parsed.response;
     }
     if (draining) {
       return shuttingDown(c);
     }
     try {
-      const out = repo.setAutonomyControlState(raw.value, {
+      const out = repo.setAutonomyControlState(parsed.data, {
         key: keyed.key,
         now: now(),
       });
@@ -5968,13 +5848,9 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
     if (!strictQuery(c, []).ok) {
       return validationError(c);
     }
-    const raw = await readJsonBody(c);
-    if (!raw.ok) {
-      return validationError(c);
-    }
-    const parsedBody = TrialStageRequestSchema.safeParse(raw.value);
-    if (!parsedBody.success) {
-      return validationError(c);
+    const parsedBody = await parseJsonBodyFor(c, TrialStageRequestSchema);
+    if (!parsedBody.ok) {
+      return parsedBody.response;
     }
     const frozen = trialProfileOf(config);
     if (frozen === null) {
@@ -5995,7 +5871,7 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
         sessionId: session.id,
         proposalId: body.id,
         status: out.status,
-        bytes: raw.bytes,
+        bytes: parsedBody.bytes,
         durationMs: Math.max(now() - started, 0),
       });
       return c.json(body, out.status as 201);
@@ -6068,17 +5944,9 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
     if ("response" in session) {
       return session.response;
     }
-    const query = strictQuery(c, ["limit"]);
-    if (!query.ok) {
-      return validationError(c);
-    }
-    const parsed = AutonomyListQuerySchema.safeParse({
-      ...(query.values.limit !== undefined
-        ? { limit: query.values.limit }
-        : {}),
-    });
-    if (!parsed.success) {
-      return validationError(c);
+    const parsed = parseQuery(c, ["limit"], AutonomyListQuerySchema);
+    if (!parsed.ok) {
+      return parsed.response;
     }
     if (trialProfileOf(config) === null) {
       return trialsDisabled(c, false);
@@ -6588,12 +6456,9 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
     if (!strictQuery(c, []).ok) {
       return validationError(c);
     }
-    const raw = await readJsonBody(c);
-    if (!raw.ok) {
-      return validationError(c);
-    }
-    if (ShadowExplicitRequestSchema.safeParse(raw.value).success !== true) {
-      return validationError(c);
+    const parsed = await parseJsonBodyFor(c, ShadowExplicitRequestSchema);
+    if (!parsed.ok) {
+      return parsed.response;
     }
     if (draining) {
       // Draining replay-first (consistent with message/retry admission):
@@ -6606,7 +6471,7 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
           shadowRequestScope(session.id),
         );
         if (stored.found) {
-          const out = repo.requestShadowDeliberation(session.id, raw.value, {
+          const out = repo.requestShadowDeliberation(session.id, parsed.data, {
             key: keyed.key,
             now: now(),
           });
@@ -6618,7 +6483,7 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
       return shuttingDown(c);
     }
     try {
-      const out = repo.requestShadowDeliberation(session.id, raw.value, {
+      const out = repo.requestShadowDeliberation(session.id, parsed.data, {
         key: keyed.key,
         now: now(),
       });
@@ -6814,16 +6679,13 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
     if ("response" in session) {
       return session.response;
     }
-    const gated = strictQuery(c, ["beforeSeq", "limit"]);
-    if (!gated.ok) {
-      return validationError(c);
-    }
-    const parsed = NotificationListHttpQuerySchema.safeParse({
-      beforeSeq: gated.values.beforeSeq,
-      limit: gated.values.limit,
-    });
-    if (!parsed.success) {
-      return validationError(c);
+    const parsed = parseQuery(
+      c,
+      ["beforeSeq", "limit"],
+      NotificationListHttpQuerySchema,
+    );
+    if (!parsed.ok) {
+      return parsed.response;
     }
     if (!isSafeSeq(parsed.data.beforeSeq) || !isSafeSeq(parsed.data.limit)) {
       return validationError(c);
@@ -6851,16 +6713,13 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
     if ("response" in session) {
       return session.response;
     }
-    const gated = strictQuery(c, ["after", "limit"]);
-    if (!gated.ok) {
-      return validationError(c);
-    }
-    const parsed = NotificationForwardHttpQuerySchema.safeParse({
-      after: gated.values.after,
-      limit: gated.values.limit,
-    });
-    if (!parsed.success) {
-      return validationError(c);
+    const parsed = parseQuery(
+      c,
+      ["after", "limit"],
+      NotificationForwardHttpQuerySchema,
+    );
+    if (!parsed.ok) {
+      return parsed.response;
     }
     if (!isSafeSeq(parsed.data.after) || !isSafeSeq(parsed.data.limit)) {
       return validationError(c);
@@ -6971,12 +6830,9 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
     if ("response" in notification) {
       return notification.response;
     }
-    const gated = strictQuery(c, []);
+    const gated = parseQuery(c, [], NotificationReadHttpQuerySchema);
     if (!gated.ok) {
-      return validationError(c);
-    }
-    if (!NotificationReadHttpQuerySchema.safeParse({}).success) {
-      return validationError(c);
+      return gated.response;
     }
     try {
       const body = NotificationViewSchema.parse(
@@ -7004,12 +6860,9 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
       if ("response" in notification) {
         return notification.response;
       }
-      const gated = strictQuery(c, []);
+      const gated = parseQuery(c, [], NotificationReadHttpQuerySchema);
       if (!gated.ok) {
-        return validationError(c);
-      }
-      if (!NotificationReadHttpQuerySchema.safeParse({}).success) {
-        return validationError(c);
+        return gated.response;
       }
       try {
         const body = NotificationHistoryResponseSchema.parse(
@@ -7050,12 +6903,9 @@ export function createApp(deps: CreateAppDeps): CreatedServerApp {
       if ("response" in keyed) {
         return keyed.response;
       }
-      const raw = await readJsonBody(c);
-      if (!raw.ok) {
-        return validationError(c);
-      }
-      if (NotificationAckRequestSchema.safeParse(raw.value).success !== true) {
-        return validationError(c);
+      const parsed = await parseJsonBodyFor(c, NotificationAckRequestSchema);
+      if (!parsed.ok) {
+        return parsed.response;
       }
       // Draining admission re-check immediately before the repository
       // call (no await between here and repo.ackNotification, so a drain

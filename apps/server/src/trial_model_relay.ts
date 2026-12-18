@@ -62,6 +62,7 @@ import {
   MAX_RESPONSE_BYTES as GATEWAY_MAX_RESPONSE_BYTES,
 } from "@companion/model-local";
 import type { ServerLogger } from "./logger.js";
+import { isRecord } from "./type_guards.js";
 
 /**
  * Guest-native tool names spoken on the UDS wire (plain, no namespace).
@@ -245,10 +246,6 @@ export type RelayRequestReason =
   | "transport_error"
   | "tool_call_invalid"
   | "unsupported_capability";
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function fixedErrorBody(code: string): string {
   return JSON.stringify({ error: { message: code, type: code } });

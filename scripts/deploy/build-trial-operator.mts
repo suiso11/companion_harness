@@ -440,7 +440,7 @@ try {
   const previousOperator = existsSync(input.operatorFile)
     ? readFileSync(input.operatorFile, "utf8")
     : null;
-  atomicWrite(input.operatorFile, JSON.stringify(config, null, 2) + "\n");
+  atomicWrite(input.operatorFile, `${JSON.stringify(config, null, 2)}\n`);
   const parsed = parseOperatorConfig(readFileSync(input.operatorFile, "utf8"));
   const eff = computeEffectiveProfile(parsed);
   const fp = eff.fingerprint;
@@ -527,7 +527,7 @@ try {
     );
     for (const name of prune) {
       const target = join(input.stateRoot, name);
-      if (!target.startsWith(input.stateRoot + "/")) continue;
+      if (!target.startsWith(`${input.stateRoot}/`)) continue;
       execFileSync("chmod", ["-R", "u+rwX", target], { stdio: "ignore" });
       rmSync(target, { recursive: true, force: true });
     }

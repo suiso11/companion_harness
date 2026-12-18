@@ -6,24 +6,28 @@
 // every source turn. The UI never authorizes a plan, never applies source,
 // and never treats a candidate trial result as a host apply.
 
-export type PolicyStatus = "active" | "revoked" | "expired";
-export type PlanStatus =
+import { formatInstant } from "./view_shared.js";
+
+export { formatInstant };
+
+type PolicyStatus = "active" | "revoked" | "expired";
+type PlanStatus =
   | "frozen"
   | "needs_decision"
   | "discuss"
   | "blocked"
   | "superseded"
   | "dispatched";
-export type ExecutionStatus =
+type ExecutionStatus =
   | "reserved"
   | "authorized"
   | "blocked"
   | "denied"
   | "superseded";
-export type IntentKind = "execute" | "discuss" | "unclear";
+type IntentKind = "execute" | "discuss" | "unclear";
 export type Operation = "investigate" | "implement";
 
-export interface PolicyCaps {
+interface PolicyCaps {
   readonly timeoutMs: number;
   readonly maxOutputBytes: number;
   readonly maxModelCalls: number;
@@ -50,14 +54,14 @@ export interface StandingPolicy {
   readonly createdAt: number;
 }
 
-export interface IntentQuote {
+interface IntentQuote {
   readonly turnId: string;
   readonly runId: string;
   readonly text: string;
   readonly seq: number;
 }
 
-export interface PlanIntent {
+interface PlanIntent {
   readonly kind: IntentKind;
   readonly quotes: readonly IntentQuote[];
   readonly latestUserTurnId: string;
@@ -564,16 +568,6 @@ export function operationText(operation: Operation): string {
   return operation === "implement" ? "実装候補" : "調査";
 }
 
-export function formatInstant(ms: number): string {
-  const date = new Date(ms);
-  if (Number.isNaN(date.getTime())) return "";
-  const pad = (value: number): string => String(value).padStart(2, "0");
-  return (
-    `${date.getFullYear()}/${pad(date.getMonth() + 1)}/${pad(date.getDate())} ` +
-    `${pad(date.getHours())}:${pad(date.getMinutes())}`
-  );
-}
-
 export function formatExpiry(value: string | null): string {
   if (value === null) return "無期限";
   const ms = Date.parse(value);
@@ -586,7 +580,7 @@ function formatBytes(bytes: number): string {
   return `${Math.round(bytes / (1024 * 1024))} MiB`;
 }
 
-export interface CapsLine {
+interface CapsLine {
   readonly label: string;
   readonly value: string;
 }

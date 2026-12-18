@@ -1,8 +1,16 @@
-// Handoff (AV03 delegation record) shared pure state (no DOM): moved from
-// the legacy `apps/server/src/ui/handoff_panel.ts` so the native Svelte
-// HandoffPanel and the legacy DOM panel share ONE guard/label source of
-// truth (no re-implementation divergence). Pure guards + labels only — no
+// Handoff (AV03 delegation record) shared pure state (no DOM): guards and
+// labels for the native Svelte HandoffPanel. Pure guards + labels only — no
 // HTTP, no document access.
+
+import {
+  isRecord,
+  readCursor,
+  readHasMore,
+  textOf,
+  UUID_RE,
+} from "./view_shared.js";
+
+export { isRecord, readCursor, readHasMore, textOf, UUID_RE };
 
 export interface HandoffView {
   readonly id: string;
@@ -40,10 +48,6 @@ export interface HandoffView {
   readonly supersededBy: string | null;
   readonly createdAt: number;
   readonly updatedAt: number;
-}
-
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
 }
 
 function isStringArray(value: unknown): value is string[] {
@@ -104,21 +108,6 @@ export function readActiveCount(body: unknown): number | null {
   return typeof body.activeCount === "number" ? body.activeCount : null;
 }
 
-/** Opaque older-page cursor (null when the server has no older page). */
-export function readCursor(body: unknown): string | null {
-  if (!isRecord(body)) return null;
-  return typeof body.nextCursor === "string" ? body.nextCursor : null;
-}
-
-export function readHasMore(body: unknown): boolean {
-  if (!isRecord(body)) return false;
-  return body.hasMore === true;
-}
-
-/** Strict UUID v4 shape (client-side pre-freeze validation only). */
-export const UUID_RE =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-
 export const STATUS_TEXT: Record<string, string> = {
   prepared: "準備中",
   dispatched: "送付済",
@@ -148,7 +137,3 @@ export const CAUSE_TEXT: Record<string, string> = {
   criteria_unmet: "条件未達",
   environment: "環境要因",
 };
-
-export function textOf(map: Record<string, string>, key: string): string {
-  return map[key] ?? key;
-}

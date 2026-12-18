@@ -1,8 +1,7 @@
 <script lang="ts">
-// PR-5 native notifications page (port of the AV05 consumer panel,
-// `apps/server/src/ui/notification_panel.ts`, markup from `ui/page.ts`).
+// PR-5 native AV05 notifications page.
 //
-// Same public API + DOM ids as the legacy panel, so the e2e specs run
+// Same public API + DOM ids as the original panel, so the e2e specs run
 // unchanged. Boundaries preserved exactly:
 // - Reads never ack: opening a notice is a pure GET; only the explicit
 //   「確認済みにする」button acks (receipt only).
@@ -28,6 +27,7 @@ import { fetchJson, postJson } from "./lib/api.js";
 // draft + natural-break seam); this page is the route-specific content in
 // the shared shell's feature slot (same pattern as MemoryPage).
 import { getSessionId } from "./lib/session.svelte.js";
+import { formatInstant, isRecord, textOf } from "./lib/view_shared.js";
 
 const RECONNECT_BASE_MS = 1000;
 const RECONNECT_MAX_MS = 10_000;
@@ -76,14 +76,6 @@ const SOURCE_TEXT: Record<string, string> = {
   task_deadline: "作業の期限",
 };
 
-function textOf(map: Record<string, string>, key: string): string {
-  return map[key] ?? "お知らせ";
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}
-
 function isView(value: unknown): value is NotificationView {
   if (!isRecord(value)) return false;
   return (
@@ -103,16 +95,6 @@ function isView(value: unknown): value is NotificationView {
     (value.contextExpiryAt === null ||
       typeof value.contextExpiryAt === "number") &&
     typeof value.createdAt === "number"
-  );
-}
-
-function formatInstant(ms: number): string {
-  const date = new Date(ms);
-  if (Number.isNaN(date.getTime())) return "";
-  const pad = (v: number): string => String(v).padStart(2, "0");
-  return (
-    `${date.getFullYear()}/${pad(date.getMonth() + 1)}/${pad(date.getDate())} ` +
-    `${pad(date.getHours())}:${pad(date.getMinutes())}`
   );
 }
 
@@ -226,10 +208,10 @@ function renderBadge(): void {
 
 function sourceLine(view: NotificationView): string {
   const parts = [
-    textOf(SOURCE_TEXT, view.sourceKind),
+    textOf(SOURCE_TEXT, view.sourceKind, "お知らせ"),
     view.scope,
-    textOf(KIND_TEXT, view.kind),
-    textOf(PRIORITY_TEXT, view.priority),
+    textOf(KIND_TEXT, view.kind, "お知らせ"),
+    textOf(PRIORITY_TEXT, view.priority, "お知らせ"),
   ];
   const when = formatInstant(view.createdAt);
   return when.length > 0 ? `${parts.join("・")}・${when}` : parts.join("・");

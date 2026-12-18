@@ -1,4 +1,4 @@
-// Confirmation-detail text for one memory handle (legacy + Svelte panels).
+// Confirmation-detail text for one memory handle (memory panel).
 //
 // The immutable cited snapshot stays DISTINCT from the CURRENT record. A
 // persistable user quote (remind#41 `evidence`) is display-only metadata on

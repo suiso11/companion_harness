@@ -306,7 +306,7 @@ let seededRunId: string | null = null;
 let watchTimers = new Map<string, number>();
 let pendingExpiryTimers = new Map<string, number>();
 const PENDING_EXPIRY_MAX_MS = 15 * 60 * 1000;
-// C22 execution Stop state by owning run (legacy client.ts parity):
+// C22 execution Stop state by owning run:
 // a live, pre-marker, cancellable Action execution keeps the generic
 // composer Stop, while a committed marker, a refused cancellability, or
 // a terminal execution hides/disables it. Runs without an entry are
@@ -2262,8 +2262,7 @@ function trackActionExecutionView(view: ExecutionView): void {
  * Read-only refresh of every decided proposal's ACTUAL execution Stop
  * state through the existing proposals/execution APIs (no DOM, no card
  * side effects). Boot awaits this before the first hydration paint so a
- * reloaded post-marker Action cannot offer Stop even briefly (legacy
- * client.ts refreshActionRunStops parity).
+ * reloaded post-marker Action cannot offer Stop even briefly.
  */
 async function refreshActionRunStops(): Promise<void> {
   if (sessionId === null) return;
@@ -2310,8 +2309,8 @@ function removeActionCard(proposalId: string): void {
 }
 
 /**
- * (Re)arm the card's single one-shot pending-expiry timer (legacy
- * client.ts schedulePendingExpiry parity). At most one timer per card,
+ * (Re)arm the card's single one-shot pending-expiry timer. At most one
+ * timer per card,
  * capped at ~15min; the callback re-checks identity and never retires a
  * decided/executing/terminal/awaiting card. Clock-skew re-arm when the
  * capped shot fires before the real deadline.
@@ -3185,7 +3184,7 @@ async function submitLogin(): Promise<void> {
 }
 
 // --- boot (C06 reload recovery) ---
-// Legacy order (client.ts boot): recover/discover first so a held discovery
+// Boot order: recover/discover first so a held discovery
 // gates boot and a recovered run owns the composer BEFORE the final
 // hydration; the subscription stays deferred until after hydration so the
 // durable history (and its terminal dedup anchor) registers first.
@@ -3515,8 +3514,8 @@ function evidenceForTurn(turn: Turn): {
   {/if}
 
   {#if activePath === "/"}
-    {#await import("./lib/AutonomyPausedBanner.svelte") then banner}
-      <svelte:component this={banner.default} />
+    {#await import("./lib/AutonomyPausedBanner.svelte") then { default: AutonomyPausedBanner }}
+      <AutonomyPausedBanner />
     {/await}
   {/if}
 
@@ -3983,8 +3982,8 @@ function evidenceForTurn(turn: Turn): {
        chunk load surfaces a plain status message instead of blanking the
        page. -->
   {#if sessionId !== null && activePath === "/"}
-    {#await import("./AgoraPanel.svelte") then module}
-      <svelte:component this={module.default} {sessionId} />
+    {#await import("./AgoraPanel.svelte") then { default: AgoraPanel }}
+      <AgoraPanel {sessionId} />
     {:catch}
       <p class="agora-load-error" role="status">
         AGORA レビューを読み込めませんでした。再読み込みしてください
@@ -3997,8 +3996,8 @@ function evidenceForTurn(turn: Turn): {
        budget, and it hides itself when the server config returns 404. The
        panel never authorizes a plan or resumes the global control. -->
   {#if sessionId !== null && activePath === "/"}
-    {#await import("./AutodispatchPanel.svelte") then module}
-      <svelte:component this={module.default} {sessionId} />
+    {#await import("./AutodispatchPanel.svelte") then { default: AutodispatchPanel }}
+      <AutodispatchPanel {sessionId} />
     {:catch}
       <p class="autodispatch-load-error" role="status">
         自動ディスパッチを読み込めませんでした。再読み込みしてください

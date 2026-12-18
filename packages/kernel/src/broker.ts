@@ -44,11 +44,9 @@ import {
   type ActualOutcome,
   isTerminalStatus,
   PROPOSAL_TTL_MS,
-  parseRunEventPayload,
   parseToolErrorCode,
   type ReportedOutcome,
   type ResultDisposition,
-  RUN_EVENT_SCHEMA_VERSION,
   type RunStatus,
   TOOL_BUDGET_DEFAULTS,
   type ToolDescriptor,
@@ -68,6 +66,7 @@ import {
   type ExecutionRecorder,
 } from "./execution_records.js";
 import type { KernelRepository } from "./repository.js";
+import { appendEventInTx } from "./run_events.js";
 import { riskySlotValues } from "./slot_roles.js";
 
 /* ------------------------------------------------------------------ */
@@ -1575,41 +1574,24 @@ export class ToolBroker {
             now,
             call.callId,
           );
-        const payload = parseRunEventPayload("tool.completed", {
-          callId: call.callId,
-          callIndex: call.callIndex,
-          tool,
-          actualOutcome: final.actualOutcome,
-          reportedOutcome: final.reportedOutcome,
-          disposition: final.disposition,
-          errorCode: final.errorCode,
-          resultDigest: final.resultDigest,
-          reusedFromCallId: final.reusedFromCallId,
-        });
-        const next = row.event_seq + 1;
-        const moved = this.db
-          .prepare(
-            "UPDATE runs SET event_seq = ? WHERE id = ? AND event_seq = ?",
-          )
-          .run(next, runId, row.event_seq);
-        if (moved.changes !== 1) {
-          throw new KernelStorageError(
-            "kernel_concurrent_conflict",
-            "concurrent event append conflict; retry the transition",
-          );
-        }
-        this.db
-          .prepare(
-            "INSERT INTO run_events (run_id, seq, schema_version, type, payload, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-          )
-          .run(
-            runId,
-            next,
-            RUN_EVENT_SCHEMA_VERSION,
-            "tool.completed",
-            JSON.stringify(payload),
-            now,
-          );
+        appendEventInTx(
+          this.db,
+          runId,
+          row.event_seq,
+          "tool.completed",
+          {
+            callId: call.callId,
+            callIndex: call.callIndex,
+            tool,
+            actualOutcome: final.actualOutcome,
+            reportedOutcome: final.reportedOutcome,
+            disposition: final.disposition,
+            errorCode: final.errorCode,
+            resultDigest: final.resultDigest,
+            reusedFromCallId: final.reusedFromCallId,
+          },
+          now,
+        );
         this.db.exec("COMMIT");
         committed = true;
         return;

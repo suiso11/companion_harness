@@ -1,5 +1,4 @@
-// Conversation-memory graph UI: deterministic layout maths (Node, no DOM)
-// plus the SSR shell gate for the new graph controls.
+// Conversation-memory graph UI: deterministic layout maths (Node, no DOM).
 
 import { describe, expect, it } from "vitest";
 import {
@@ -40,16 +39,12 @@ import {
   withTopicHubs,
   worldToScreen,
   zoomAt,
-} from "../src/ui/graph.js";
+} from "../../web/src/lib/graph.js";
 import {
   browseRunId,
   returnToBrowseGenerations,
   searchButtonDisabledAfterAbandon,
-} from "../src/ui/memory_list_actions.js";
-import {
-  renderConversationShell,
-  shellHasNoInlineScript,
-} from "../src/ui/page.js";
+} from "../../web/src/lib/memory_list_actions.js";
 
 const NODES: GraphNodeData[] = [
   {
@@ -733,55 +728,7 @@ describe("memory list browse actions", () => {
   });
 });
 
-describe("memory graph shell", () => {
-  it("renders the new controls without inline script", () => {
-    const html = renderConversationShell().toString();
-    for (const id of [
-      "memory-view-list",
-      "memory-view-graph",
-      "memory-graph",
-      "memory-graph-global",
-      "memory-graph-local",
-      "memory-graph-depth",
-      "memory-graph-retired",
-      "memory-graph-topics",
-      "memory-graph-similar",
-      "memory-graph-status",
-      "memory-graph-canvas",
-      "memory-graph-canvas-wrap",
-      "memory-graph-zoom-controls",
-      "memory-graph-zoom-in",
-      "memory-graph-zoom-out",
-      "memory-graph-zoom-fit",
-      "memory-graph-legend",
-      "memory-list-status",
-      "memory-list-all",
-      "memory-list-scroll",
-    ]) {
-      expect(html).toContain(`id="${id}"`);
-    }
-    for (const label of [
-      "事実",
-      "推論",
-      "要約",
-      "訂正",
-      "統合",
-      "引退",
-      "話題",
-      "関連（自動）",
-      "話題を表示",
-      "自動関連を表示",
-      "全体表示",
-      "すべて表示",
-    ]) {
-      expect(html).toContain(label);
-    }
-    expect(html).toContain('aria-pressed="true"');
-    expect(html).toContain('aria-pressed="false"');
-    expect(html).toContain('aria-label="記憶グラフ"');
-    expect(shellHasNoInlineScript(html)).toBe(true);
-  });
-
+describe("graph payload shape", () => {
   it("accepts a graph payload structurally (contract-shaped data)", () => {
     const data: GraphData = {
       searchId: "graph-search-1",

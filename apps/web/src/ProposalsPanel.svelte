@@ -1,11 +1,9 @@
 <script lang="ts">
-// Native port of the AV03 conversation-proposal consumer panel (legacy
-// `apps/server/src/ui/proposal_panel.ts`, markup from `ui/page.ts`).
+// Native AV03 conversation-proposal consumer panel.
 //
-// Same DOM ids / API endpoints / notices as the legacy panel, so the e2e
-// specs run unchanged. The pure guards/labels/state types are SHARED with
-// the legacy panel via `lib/proposal_shared.ts` (one source of truth);
-// only the imperative DOM rendering becomes Svelte runes.
+// Same DOM ids / API endpoints / notices as the original panel, so the e2e
+// specs run unchanged. Pure guards/labels/state types live in
+// `lib/proposal_shared.ts`.
 //
 // Boundaries preserved exactly (pinned by regressions):
 // - Pending drafts stay QUIET: a badge counts them, a one-line brief

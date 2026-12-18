@@ -8,6 +8,7 @@
 // it renders through text interpolation only (no {@html}). The only external
 // link is the backend-verified `resultUrl` for the fixed `/t/<id>` target.
 import { type ApiResult, fetchJson, postJson } from "./lib/api.js";
+import { formatInstant, isRecord } from "./lib/view_shared.js";
 
 const SETTLED_EVENT = "ch:run-settled";
 
@@ -96,10 +97,6 @@ let boundSeq = 0;
 let loadSeq = 0;
 let actionSeq = 0;
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}
-
 function isNullableString(value: unknown): boolean {
   return value === null || typeof value === "string";
 }
@@ -179,16 +176,6 @@ function parseSendResponse(body: unknown): SendResponse | null {
 
 function isCurrent(sid: string, seq: number): boolean {
   return boundSession === sid && boundSeq === seq && sessionId === sid;
-}
-
-function formatInstant(ms: number): string {
-  const date = new Date(ms);
-  if (Number.isNaN(date.getTime())) return "";
-  const pad = (value: number): string => String(value).padStart(2, "0");
-  return (
-    `${date.getFullYear()}/${pad(date.getMonth() + 1)}/${pad(date.getDate())} ` +
-    `${pad(date.getHours())}:${pad(date.getMinutes())}`
-  );
 }
 
 function effectiveStatus(proposal: Proposal): EffectiveStatus {

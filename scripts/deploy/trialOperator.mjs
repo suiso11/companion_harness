@@ -407,7 +407,7 @@ export function frozenRootReferencedByOperator(operatorJsonText, stateRoot) {
   const rootDir =
     isRecord(doc) && isRecord(doc.sealed) ? doc.sealed.rootDir : null;
   if (typeof rootDir !== "string" || !ABS_RE.test(rootDir)) return null;
-  const prefix = stateRoot.replace(/\/+$/, "") + "/";
+  const prefix = `${stateRoot.replace(/\/+$/, "")}/`;
   if (!rootDir.startsWith(prefix)) return null;
   const name = rootDir.slice(prefix.length).split("/")[0];
   return typeof name === "string" && FROZEN_ROOT_RE.test(name) ? name : null;

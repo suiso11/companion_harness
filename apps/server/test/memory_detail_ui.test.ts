@@ -1,4 +1,4 @@
-// Memory detail rendering (legacy + Svelte panels share this formatter):
+// Memory detail rendering (shared pure formatter):
 // the persisted user quote (remind#41) is displayed as 元の発言 only when
 // present, without replacing the cited snapshot or current body.
 
@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 import {
   formatMemoryDetailText,
   memoryEvidenceLine,
-} from "../src/ui/memory_detail.js";
+} from "../../web/src/lib/memory_detail.js";
 
 function view(evidence: string | null | undefined) {
   const current = {

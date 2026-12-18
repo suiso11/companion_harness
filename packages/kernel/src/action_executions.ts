@@ -97,7 +97,11 @@ import {
   authoritativeCreateTitleMatches,
   toCalendarObservation,
 } from "./calendar_tools.js";
-import { canonicalJsonString, sha256Hex } from "./canonical.js";
+import {
+  canonicalJsonString,
+  sha256Hex,
+  withImmediateTx,
+} from "./canonical.js";
 import {
   ActionNotCancellableError,
   DatabaseStateInvalidError,
@@ -106,7 +110,7 @@ import {
   RepositoryValidationError,
 } from "./errors.js";
 import type { ReferenceManager } from "./reference_manager.js";
-import { appendEventInTx, withImmediate } from "./repository.js";
+import { appendEventInTx } from "./run_events.js";
 
 /* ------------------------------------------------------------------ */
 /* Authoritative observation port (read-only, injected)                 */
@@ -561,7 +565,7 @@ export function createActionExecutionService(
   ): ActionPickupResult {
     const id = requireId(runId, "runId");
     const now = nowMs(transition.now);
-    return withImmediate(db, () => {
+    return withImmediateTx(db, () => {
       const run = assertActionRun(id);
       if (run.status !== "queued") {
         return {
@@ -757,7 +761,7 @@ export function createActionExecutionService(
   ): ActionPreflightFailedTerminal {
     const id = requireId(runId, "runId");
     const now = nowMs(transition.now);
-    return withImmediate(db, () => {
+    return withImmediateTx(db, () => {
       const run = assertActionRun(id);
       if (run.status !== "running") {
         return {
@@ -860,7 +864,7 @@ export function createActionExecutionService(
     if (details.reason !== "stale" && details.reason !== "deleted") {
       throw new RepositoryValidationError("block reason must be stale|deleted");
     }
-    return withImmediate(db, () => {
+    return withImmediateTx(db, () => {
       const run = assertActionRun(id);
       if (run.status !== "running") {
         return {
@@ -1085,7 +1089,7 @@ export function createActionExecutionService(
   ): ActionGrantGate {
     const id = requireId(runId, "runId");
     const now = nowMs(gate.now);
-    return withImmediate(db, () => {
+    return withImmediateTx(db, () => {
       const run = assertActionRun(id);
       // Pre-marker cancel contention: a run that lost the race to a cancel
       // CAS (cancelled, failed, cancelled-requested, terminal) never grants.
@@ -1227,7 +1231,7 @@ export function createActionExecutionService(
     const session = requireId(sessionId, "sessionId");
     const id = requireId(runId, "runId");
     const at = nowMs(now);
-    return withImmediate(db, () => {
+    return withImmediateTx(db, () => {
       // Ownership BEFORE any state inspection: a run owned by another
       // session is indistinguishable from a missing one (404).
       const run = assertActionRun(id);
@@ -1399,7 +1403,7 @@ export function createActionExecutionService(
     preflightSnapshotId: string | null,
     now: number,
   ): ActionFinishResult {
-    return withImmediate(db, () => {
+    return withImmediateTx(db, () => {
       const run = assertActionRun(id);
       if (run.status !== "running") {
         return {
@@ -2687,7 +2691,7 @@ export function createActionExecutionService(
     now?: number,
   ): ActionRecoverySummary {
     const at = nowMs(now);
-    return withImmediate(db, () => {
+    return withImmediateTx(db, () => {
       // ALL m5-action runs, LEFT over executions: the previous INNER JOIN
       // silently EXCLUDED an Action Run whose execution row is missing, so
       // a real orphan was never validated. Every Action Run is read here;
@@ -2756,7 +2760,7 @@ export function createActionExecutionService(
   ): ActionRunRecoveryResult {
     const id = requireId(runId, "runId");
     const at = nowMs(now);
-    return withImmediate(db, () => {
+    return withImmediateTx(db, () => {
       const run = assertActionRun(id);
       if (run.status !== "running") {
         return { applied: false as const, runStatus: run.status };

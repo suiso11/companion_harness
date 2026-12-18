@@ -1,6 +1,6 @@
-// Pure list-action decisions shared by the legacy client and the Svelte
-// memory panel. Both surfaces keep separate search/detail generations and a
-// browse view that can be re-entered while reads are still in flight.
+// Pure list-action decisions for the Svelte memory panel. The panel keeps
+// separate search/detail generations and a browse view that can be re-entered
+// while reads are still in flight.
 
 /**
  * Run binding used by the list browse: the active run wins, else the latest

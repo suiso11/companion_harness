@@ -8,7 +8,7 @@
 // CSP: no inline styles or style: directives; the mouth is an SVG attribute
 // (`ry`) driven by state.
 
-import { onMount } from "svelte";
+import { onMount, untrack } from "svelte";
 import { fetchJson } from "./lib/api.js";
 import { BehaviorBrain } from "./lib/avatar_behavior.js";
 import {
@@ -40,7 +40,7 @@ const POLL_MS = 3000;
 
 let { pet = false }: { pet?: boolean } = $props();
 
-let auto = $state(pet);
+let auto = $state(untrack(() => pet));
 let level = $state(0);
 let speaking = $state(false);
 let visionBusy = $state(false);
@@ -316,15 +316,14 @@ onMount(() => {
         data-x={walkX.toFixed(3)}
       >
         {#if avatar?.kind === "vrm"}
-          {#await import("./VrmStage.svelte") then mod}
-            <svelte:component this={mod.default} url={avatar.url} {level} />
+          {#await import("./VrmStage.svelte") then { default: VrmStage }}
+            <VrmStage url={avatar.url} {level} />
           {:catch}
             <p class="notice">3Dステージを読み込めませんでした</p>
           {/await}
         {:else if avatar?.kind === "fbx"}
-          {#await import("./FbxStage.svelte") then mod}
-            <svelte:component
-              this={mod.default}
+          {#await import("./FbxStage.svelte") then { default: FbxStage }}
+            <FbxStage
               url={avatar.url}
               texturesUrl={avatar.texturesUrl}
               version={avatar.assetVersion}

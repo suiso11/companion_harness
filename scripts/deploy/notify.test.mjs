@@ -39,7 +39,7 @@ function fixture(envFileContents) {
     join(binDir, "pnpm"),
     [
       "#!/bin/sh",
-      'if [ -n "${COMPANION_DB_PATH+x}" ]; then',
+      `if [ -n "\${COMPANION_DB_PATH+x}" ]; then`,
       '  printf "set:%s" "$COMPANION_DB_PATH" > "$CAPTURE"',
       "else",
       '  printf "unset" > "$CAPTURE"',

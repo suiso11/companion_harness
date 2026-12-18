@@ -1,11 +1,9 @@
 <script lang="ts">
-// Native port of the AV04 learning consumer panel (legacy
-// `apps/server/src/ui/learning_panel.ts`, markup from `ui/page.ts`).
+// Native AV04 learning consumer panel.
 //
-// Same DOM ids / API endpoints / notices as the legacy panel, so the e2e
-// specs run unchanged. The pure guards/labels/state types are SHARED with
-// the legacy panel via `lib/learning_shared.ts` (one source of truth);
-// only the imperative DOM rendering becomes Svelte runes.
+// Same DOM ids / API endpoints / notices as the original panel, so the e2e
+// specs run unchanged. Pure guards/labels/state types live in
+// `lib/learning_shared.ts`.
 //
 // Boundaries preserved exactly (pinned by regressions):
 // - Hypotheses stay QUIET labels with the explicit「仮説」badge; a

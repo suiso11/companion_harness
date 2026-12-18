@@ -1,8 +1,10 @@
-// AV03 conversation-proposal shared pure state (no DOM): moved from the
-// legacy `apps/server/src/ui/proposal_panel.ts` so the native Svelte
-// ProposalsPanel and the legacy DOM panel share ONE guard/label source of
-// truth (no re-implementation divergence). Pure guards + labels only — no
-// HTTP, no document access.
+// AV03 conversation-proposal shared pure state (no DOM): guards and labels
+// for the native Svelte ProposalsPanel. Pure guards + labels only — no HTTP,
+// no document access.
+
+import { isRecord, readCursor, readHasMore, textOf } from "./view_shared.js";
+
+export { isRecord, readCursor, readHasMore, textOf };
 
 export interface ProposalView {
   readonly id: string;
@@ -24,10 +26,6 @@ export interface ProposalView {
   readonly acceptedTargetId: string | null;
   readonly createdAt: number;
   readonly updatedAt: number;
-}
-
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
 }
 
 export function isProposalView(value: unknown): value is ProposalView {
@@ -67,17 +65,6 @@ export function readItems(body: unknown): ProposalView[] {
   return items.filter(isProposalView);
 }
 
-/** Opaque older-page cursor (null when the server has no older page). */
-export function readCursor(body: unknown): string | null {
-  if (!isRecord(body)) return null;
-  return typeof body.nextCursor === "string" ? body.nextCursor : null;
-}
-
-export function readHasMore(body: unknown): boolean {
-  if (!isRecord(body)) return false;
-  return body.hasMore === true;
-}
-
 /** ALL owned pending drafts (never page-limited); -1 when unknown. */
 export function readPendingCount(body: unknown): number {
   if (!isRecord(body)) return -1;
@@ -101,7 +88,3 @@ export const STATUS_TEXT: Record<string, string> = {
   accepted: "採用済み",
   rejected: "見送り",
 };
-
-export function textOf(map: Record<string, string>, key: string): string {
-  return map[key] ?? key;
-}

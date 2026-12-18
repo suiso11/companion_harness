@@ -811,14 +811,15 @@ describe("sealed pi-orch bridge portable protocol/command contract", () => {
     const config = structuredClone(fixture.config);
     const check = config.profile.checks["synthetic-check"];
     expect(check).toBeDefined();
-    check!.args = [
+    if (check === undefined) throw new Error("missing synthetic-check");
+    check.args = [
       "/deps/node_modules/@biomejs/biome/bin/biome",
       "check",
       "/work",
     ];
     expect(() => parseOperatorConfig(JSON.stringify(config))).not.toThrow();
 
-    check!.args = ["/etc/passwd"];
+    check.args = ["/etc/passwd"];
     expect(() => parseOperatorConfig(JSON.stringify(config))).toThrow(
       /absolute entries must be \/work, \/scratch, or \/deps/,
     );
