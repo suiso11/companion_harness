@@ -1,5 +1,6 @@
 import {
   CITATION_ID_REGEX,
+  countCodePoints,
   SNAPSHOT_BODY_VERSION,
   type StructuredAnswer,
 } from "@companion/contracts";
@@ -24,7 +25,7 @@ function isDeliveredSnippet(value: unknown): boolean {
   if (typeof value !== "string" || value.length === 0) {
     return false;
   }
-  const size = Array.from(value).length;
+  const size = countCodePoints(value);
   return size >= 1 && size <= 512;
 }
 

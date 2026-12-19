@@ -62,6 +62,7 @@ import {
   type ConversationDraftKind,
   type ConversationProposalTarget,
   ConversationProposalViewSchema,
+  countCodePoints,
   IDEMPOTENCY_SCOPE_AUTONOMY_CONTROL,
   isStrictCalendarInstant,
   type ProvenanceSource,
@@ -95,6 +96,10 @@ import {
   writeStoredIdempotency,
 } from "./kernel_idempotency.js";
 import { withSavepointTx } from "./kernel_tx.js";
+import {
+  requireUuidV4 as requireId,
+  requireIdempotencyKey as requireKey,
+} from "./kernel_validation.js";
 import { flagLearningReevaluationInTx } from "./learning.js";
 import {
   enqueueShadowSourceInTx,
@@ -173,20 +178,6 @@ function parseOrValidation<T>(fn: () => T, what: string): T {
       cause: error,
     });
   }
-}
-
-function requireKey(key: unknown): string {
-  if (!isUuidV4(key)) {
-    throw new RepositoryValidationError("Idempotency-Key must be a UUID v4");
-  }
-  return (key as string).toLowerCase();
-}
-
-function requireId(id: unknown, what: string): string {
-  if (!isUuidV4(id)) {
-    throw new RepositoryValidationError(`${what} must be a UUID v4`);
-  }
-  return id as string;
 }
 
 function withImmediate<T>(db: Database.Database, fn: () => T): T {
@@ -2893,10 +2884,6 @@ function appendProposalEventInTx(
   );
 }
 
-function codePointsOf(text: string): number {
-  return Array.from(text).length;
-}
-
 /**
  * Count EXACT occurrences of `quote` inside `body`, including overlaps
  * (e.g. quote "aa" occurs twice in body "aaa"). Matching is exact on the
@@ -2982,14 +2969,14 @@ export function stageConversationProposal(
     );
   }
   const quoteCap = draft.target === "task" ? 256 : 2000;
-  if (codePointsOf(quote) > quoteCap) {
+  if (countCodePoints(quote) > quoteCap) {
     throw new RepositoryValidationError(
       `sourceQuote over ${quoteCap} code points`,
     );
   }
   if (
     draft.interpretation.length === 0 ||
-    codePointsOf(draft.interpretation) > 2000
+    countCodePoints(draft.interpretation) > 2000
   ) {
     throw new RepositoryValidationError(
       "interpretation must be 1..2000 code points",

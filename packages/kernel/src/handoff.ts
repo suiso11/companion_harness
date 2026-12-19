@@ -51,7 +51,6 @@ import type Database from "better-sqlite3";
 import {
   generateId,
   IDEMPOTENCY_OPERATIONS,
-  isUuidV4,
   requestHash,
   withImmediateTx,
 } from "./canonical.js";
@@ -66,6 +65,10 @@ import {
   writeStoredIdempotency,
 } from "./kernel_idempotency.js";
 import { withSavepointTx } from "./kernel_tx.js";
+import {
+  requireUuidV4 as requireId,
+  requireIdempotencyKey as requireKey,
+} from "./kernel_validation.js";
 
 /** CAS version mismatch on a handoff mutation (409). */
 export class HandoffVersionConflictError extends KernelStorageError {
@@ -115,20 +118,6 @@ function parseOrValidation<T>(fn: () => T, what: string): T {
       cause: error,
     });
   }
-}
-
-function requireKey(key: unknown): string {
-  if (!isUuidV4(key)) {
-    throw new RepositoryValidationError("Idempotency-Key must be a UUID v4");
-  }
-  return (key as string).toLowerCase();
-}
-
-function requireId(id: unknown, what: string): string {
-  if (!isUuidV4(id)) {
-    throw new RepositoryValidationError(`${what} must be a UUID v4`);
-  }
-  return id as string;
 }
 
 function withImmediate<T>(db: Database.Database, fn: () => T): T {

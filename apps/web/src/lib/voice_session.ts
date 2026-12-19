@@ -10,6 +10,8 @@ import {
 } from "./voice_loop.js";
 
 const NO_VOICE_CONFIG = "音声設定がありません";
+const CAPTURE_WORKLET_URL = "/assets/svelte-app-pcm-worklet.js";
+const CAPTURE_PROCESSOR = "svelte-pcm-capture";
 
 export interface VoiceSessionHandlers {
   /** Speech began (voiced for minSpeechMs): the caller decides on barge-in. */
@@ -51,10 +53,14 @@ export async function startVoiceSession(
   // Setup failures must not leave the microphone recording silently.
   try {
     const source = ctx.createMediaStreamSource(stream);
-    // shortcut: ScriptProcessorNode is deprecated, but the strict CSP
-    // (no blob:/module worklet URLs) leaves it as the only PCM capture; move
-    // to an AudioWorklet served from 'self' when the CSP allows a worklet.
-    const processor = ctx.createScriptProcessor(512, 1, 1);
+    await ctx.audioWorklet.addModule(CAPTURE_WORKLET_URL);
+    const processor = new AudioWorkletNode(ctx, CAPTURE_PROCESSOR, {
+      numberOfInputs: 1,
+      numberOfOutputs: 1,
+      outputChannelCount: [1],
+      channelCount: 1,
+      channelCountMode: "explicit",
+    });
     const mute = ctx.createGain();
     mute.gain.value = 0; // a processor only ticks while connected onward
     const detector = new UtteranceDetector({
@@ -90,11 +96,9 @@ export async function startVoiceSession(
       }
     }
 
-    processor.onaudioprocess = (event) => {
+    processor.port.onmessage = (event: MessageEvent<Float32Array>) => {
       if (stopped) return;
-      // The engine reuses the input buffer; copy before keeping it.
-      const frame = new Float32Array(event.inputBuffer.getChannelData(0));
-      for (const ev of detector.push(frame)) {
+      for (const ev of detector.push(event.data)) {
         if (ev.kind === "speechStarted") handlers.onSpeechStart();
         else void transcribe(ev.samples);
       }
@@ -107,7 +111,8 @@ export async function startVoiceSession(
       stop(): void {
         if (stopped) return;
         stopped = true;
-        processor.onaudioprocess = null;
+        processor.port.onmessage = null;
+        processor.port.close();
         source.disconnect();
         processor.disconnect();
         mute.disconnect();

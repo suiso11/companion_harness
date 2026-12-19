@@ -38,6 +38,10 @@ import {
   readStoredIdempotency,
   writeStoredIdempotency,
 } from "./kernel_idempotency.js";
+import {
+  requireUuidV4 as requireId,
+  requireIdempotencyKey as requireKey,
+} from "./kernel_validation.js";
 
 export type { TrialProfileSnapshot, TrustedRuntimeObservation };
 
@@ -58,27 +62,6 @@ function parseOr<T>(fn: () => T, what: string): T {
     });
   }
 }
-function requireKey(k: unknown): string {
-  const s = typeof k === "string" ? k.toLowerCase() : "";
-  if (
-    !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
-      s,
-    )
-  )
-    throw new RepositoryValidationError("Idempotency-Key must be a UUID v4");
-  return s;
-}
-function requireId(id: unknown, what: string): string {
-  if (
-    typeof id !== "string" ||
-    !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
-      id,
-    )
-  )
-    throw new RepositoryValidationError(`${what} must be a UUID v4`);
-  return id;
-}
-
 function requireSession(db: Database.Database, s: string) {
   const r = db.prepare("SELECT id FROM sessions WHERE id=?").get(s) as
     | { id: string }

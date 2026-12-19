@@ -45,11 +45,10 @@
 // the server logger's whitelisted fields). No conversation text, scopes,
 // paths, CLI bodies, or raw errors are ever logged.
 
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import {
   collectCitedMemoryOrdinals,
   formatZonedDateTime,
-  isCanonicalIsoInstant,
   type MemoryMaintenanceOp,
 } from "@companion/kernel";
 import type { ChatResult } from "@companion/model-local";
@@ -65,6 +64,27 @@ import {
   type MemoryCliFailureCode,
 } from "./memory_cli.js";
 import {
+  type EpisodeContext,
+  fetchMemoryEpisodes,
+  fetchMemoryEpisodeWindows,
+} from "./memory_episodes.js";
+import {
+  type GraphCacheEntry,
+  type GraphContext,
+  readMemoryGraphGlobal,
+  readMemoryGraphLocal,
+} from "./memory_graph.js";
+import {
+  freshRecordForStaging,
+  getMemoryOperation,
+  getMemoryRecallExposure,
+  hashDrainingReplay,
+  type ManagementContext,
+  parseSearchItems,
+  resolveManagementTarget,
+  stageMemoryMutation as stageMemoryMutationWithContext,
+} from "./memory_management.js";
+import {
   countCodePoints,
   EXTRACT_KINDS,
   EXTRACT_SENSITIVITIES,
@@ -77,27 +97,20 @@ import {
   MEMORY_CORRECTION_BODY_MAX_CP,
   MEMORY_DISTILL_TIMEOUT_MS,
   MEMORY_DRAIN_BATCH,
-  MEMORY_EVENT_BODY_MAX_CP,
   MEMORY_EXTRACT_BODY_MAX_CP,
   MEMORY_EXTRACT_INPUT_MAX_CP,
   MEMORY_EXTRACT_RETRY_MAX_ATTEMPTS,
   MEMORY_EXTRACT_SYSTEM_PROMPT,
   MEMORY_EXTRACT_TIMEOUT_MS,
-  MEMORY_GRAPH_EDGE_MAX,
-  MEMORY_GRAPH_LABEL_MAX_CP,
   MEMORY_GRAPH_NODE_MAX,
   MEMORY_GRAPH_PAGE_LIMIT_DEFAULT,
-  MEMORY_GRAPH_PAGE_MAX,
-  MEMORY_GRAPH_VERSION_ATTEMPTS,
   MEMORY_JOB_MAX_ATTEMPTS,
   MEMORY_PRIVACY_ORIGIN_CONVERSATION,
   MEMORY_PRIVACY_SENSITIVITY_SENSITIVE,
   MEMORY_PROVENANCE_SOURCE,
-  MEMORY_REACTIVATE_REASON,
   MEMORY_RECALL_QUERY_MAX_CP,
   MEMORY_RECALL_RUN_MARKER,
   MEMORY_REMIND_TAGS_MAX,
-  MEMORY_RETIRE_REASON,
   MEMORY_SEARCH_LIMIT_MAX,
   MEMORY_SEARCH_QUERY_MAX_CP,
   MEMORY_STATS_ACTIVE_ROW_CAP,
@@ -108,16 +121,9 @@ import {
   MEMORY_TOPIC_MAX,
   MEMORY_TOPIC_SYSTEM_PROMPT,
   type MemoryDetailResult,
-  type MemoryEpisodeItemResult,
-  type MemoryEpisodesResult,
-  type MemoryEpisodeWindowResult,
-  type MemoryEpisodeWindowsResult,
-  type MemoryGraphEdgeResult,
-  type MemoryGraphNodeResult,
   type MemoryGraphResult,
   MemoryManageCancelled,
   MemoryManageError,
-  type MemoryOperationStatus,
   type MemoryPrivacySensitivity,
   type MemoryRecallItem,
   type MemorySearchHit,
@@ -128,13 +134,10 @@ import {
   type MemoryStats,
   type MemoryStatsImportanceBucket,
   MIN_MEMORY_EXTRACT_TIMEOUT_MS,
-  normalizeRecalledEvidence,
   normalizeStoredEvidence,
   normalizeTopics,
   parseExtractionOutcome,
   parseRecallData,
-  type RawGraphEdge,
-  type RawGraphNode,
   sliceCodePoints,
   splitRawChunks,
   stableMemoryJobKey,
@@ -266,15 +269,7 @@ export function createMemoryService(
    * The cached raw traversal is reused only when `graph.version` matches;
    * handles are re-minted (reused) from the durable search on every read.
    */
-  const graphCache = new Map<
-    string,
-    {
-      version: string;
-      nodes: RawGraphNode[];
-      edges: RawGraphEdge[];
-      truncated: boolean;
-    }
-  >();
+  const graphCache = new Map<string, GraphCacheEntry>();
 
   let started = false;
   let stopped = false;
@@ -466,6 +461,22 @@ export function createMemoryService(
       // Logging never fails memory work.
     }
   };
+
+  const managementContext: ManagementContext = {
+    repo,
+    scope,
+    address,
+    cliCall,
+    now,
+    ensureActive: throwIfStagingCancelled,
+  };
+  const graphContext: GraphContext = {
+    ...managementContext,
+    pageLimit: graphPageLimit,
+    cache: graphCache,
+    log,
+  };
+  const episodeContext: EpisodeContext = { cliCall, address, scope };
 
   /** Fixed failure code for the activity table (never a raw CLI message). */
   function maintenanceErrorCode(
@@ -3055,320 +3066,6 @@ export function createMemoryService(
   //   same-scope search target; multiple candidates without an explicit
   //   user selection return `needs_clarification` and stage NOTHING.
 
-  /** Validate one explicit-search response item (fail-closed per item). */
-  function parseSearchItems(data: Record<string, unknown> | null): {
-    searchId: string;
-    items: Array<{
-      id: string;
-      snippet: string;
-      status: string;
-      revision: number | null;
-      createdAt?: string;
-    }>;
-  } | null {
-    if (data === null || typeof data.searchId !== "string") {
-      return null;
-    }
-    const searchId = data.searchId;
-    if (
-      searchId.length < 1 ||
-      searchId.length > 256 ||
-      hasControlCode(searchId)
-    ) {
-      return null;
-    }
-    const rawItems = data.items;
-    if (!Array.isArray(rawItems)) {
-      return null;
-    }
-    const items: Array<{
-      id: string;
-      snippet: string;
-      status: string;
-      revision: number | null;
-      createdAt?: string;
-    }> = [];
-    for (const item of rawItems.slice(0, MEMORY_SEARCH_LIMIT_MAX)) {
-      if (!isRecord(item)) {
-        continue;
-      }
-      const { id, snippet, status, revision, createdAt } = item as {
-        id?: unknown;
-        snippet?: unknown;
-        status?: unknown;
-        revision?: unknown;
-        createdAt?: unknown;
-      };
-      if (
-        typeof id !== "string" ||
-        id.length < 1 ||
-        id.length > 256 ||
-        hasControlCode(id) ||
-        typeof snippet !== "string" ||
-        snippet.length < 1 ||
-        countCodePoints(snippet) > 512 ||
-        (status !== "active" && status !== "retired")
-      ) {
-        continue;
-      }
-      // Real per-record version snapshot when the CLI supplies it; null is
-      // a valid unknown that later stages safely upgrade from the fresh
-      // `record.get` (never guessed, never rebound silently).
-      let snapshotRevision: number | null = null;
-      if (revision !== undefined && revision !== null) {
-        if (
-          typeof revision !== "number" ||
-          !Number.isInteger(revision) ||
-          revision < 1 ||
-          revision > 1_000_000
-        ) {
-          continue;
-        }
-        snapshotRevision = revision;
-      }
-      items.push({
-        id,
-        snippet,
-        status,
-        revision: snapshotRevision,
-        ...(isCanonicalIsoInstant(createdAt) ? { createdAt } : {}),
-      });
-    }
-    return { searchId, items };
-  }
-
-  /** Validate one `record.get` response record (closed shape, bounded). */
-  function parseRecordDetail(data: Record<string, unknown> | null): {
-    id: string;
-    body: string;
-    kind: string;
-    status: string;
-    revision: number;
-    source: string;
-    observedAt: string;
-    createdAt: string;
-    scope: string;
-    evidence: string | null;
-  } | null {
-    if (data === null || !isRecord(data.record)) {
-      return null;
-    }
-    const record = data.record as Record<string, unknown>;
-    const { id, body, kind, status, revision, createdAt, scope, evidence } =
-      record as {
-        id?: unknown;
-        body?: unknown;
-        kind?: unknown;
-        status?: unknown;
-        revision?: unknown;
-        createdAt?: unknown;
-        scope?: unknown;
-        evidence?: unknown;
-      };
-    const provenance = record.provenance as unknown;
-    // Remind nests provenance as { source, observedAt } in remember/correct
-    // but flattens get responses to `source`/`observedAt` top-level fields
-    // (see live probe): accept both shapes, never reject a real record.
-    let source: unknown;
-    let observedAt: unknown;
-    if (isRecord(provenance)) {
-      source = provenance.source;
-      observedAt = provenance.observedAt;
-    } else {
-      source = record.source;
-      observedAt = record.observedAt;
-    }
-    if (
-      typeof id !== "string" ||
-      id.length < 1 ||
-      id.length > 256 ||
-      hasControlCode(id) ||
-      typeof body !== "string" ||
-      countCodePoints(body) < 1 ||
-      countCodePoints(body) > MEMORY_EVENT_BODY_MAX_CP ||
-      typeof kind !== "string" ||
-      kind.length < 1 ||
-      kind.length > 64 ||
-      typeof status !== "string" ||
-      typeof revision !== "number" ||
-      !Number.isInteger(revision) ||
-      revision < 1 ||
-      typeof source !== "string" ||
-      source.length < 1 ||
-      source.length > 512 ||
-      typeof observedAt !== "string" ||
-      observedAt.length < 1 ||
-      observedAt.length > 128 ||
-      typeof createdAt !== "string" ||
-      createdAt.length < 1 ||
-      typeof scope !== "string" ||
-      scope.length < 1
-    ) {
-      return null;
-    }
-    return {
-      id,
-      body,
-      kind,
-      status,
-      revision,
-      source,
-      observedAt,
-      createdAt,
-      scope,
-      evidence: normalizeRecalledEvidence(evidence),
-    };
-  }
-
-  function requestHashForManagement(parts: Record<string, unknown>): string {
-    const digest = createHash("sha256")
-      .update(`memory-manage:${JSON.stringify(parts)}`)
-      .digest("hex");
-    return digest;
-  }
-
-  function isUuidLike(value: string): boolean {
-    return /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(
-      value,
-    );
-  }
-
-  /**
-   * Resolve a management target server-side. Returns the bound snapshot
-   * (fixed record id, never rebound) or a fail-closed outcome.
-   *
-   * Caller origin is server-known (`trustedSelection`): true ONLY for the
-   * trusted USER UI selection path (HTTP route hardcodes it). The model
-   * tool path always passes false (hardcoded in bootstrap, never derived
-   * from model args — a model-controlled flag can never set trusted).
-   * - Trusted UI: an exact `handle` binds that snapshot; a missing handle
-   *   binds ONLY a single-candidate search, else `needs_clarification`.
-   * - Model (untrusted): a missing handle binds ONLY a single-candidate
-   *   search (with a fresh `record.get` validation by the caller); ANY
-   *   multi-candidate search returns `needs_clarification` and stages
-   *   NOTHING — even when the model supplied an explicit `m1`.
-   */
-  function resolveManagementTarget(
-    sessionId: string,
-    searchId: string,
-    handle: string | undefined,
-    trustedSelection: boolean,
-  ):
-    | { readonly bound: { recordId: string; status: string; snippet: string } }
-    | {
-        readonly refused: "needs_clarification" | "target_not_found";
-        readonly candidates?: readonly MemorySearchHit[];
-      } {
-    let header: ReturnType<typeof repo.getMemorySearch>;
-    try {
-      header = repo.getMemorySearch(searchId);
-    } catch {
-      return { refused: "target_not_found" };
-    }
-    // Session binding: a handle is valid only within the session whose
-    // search created it. Cross-session/scope smuggling fails closed with
-    // the same fixed code (no existence oracle across sessions).
-    if (header === null || header.sessionId !== sessionId) {
-      return { refused: "target_not_found" };
-    }
-    if (header.scope !== scope) {
-      return { refused: "target_not_found" };
-    }
-    let items: ReturnType<typeof repo.listMemorySearchItems>;
-    try {
-      items = repo.listMemorySearchItems(searchId);
-    } catch {
-      return { refused: "target_not_found" };
-    }
-    if (items.length === 0) {
-      return { refused: "target_not_found" };
-    }
-    // Untrusted (model) origin: multi-candidate searches NEVER bind — not
-    // even with an explicit model-supplied handle. The model must ask the
-    // user for clarification; only an exactly-one-candidate search binds
-    // (fresh-validated by the caller afterwards).
-    if (!trustedSelection && items.length > 1) {
-      return {
-        refused: "needs_clarification",
-        candidates: items.map((entry) => ({
-          handle: entry.handle,
-          snippet: entry.snippet,
-          status: entry.status as "active" | "retired",
-        })),
-      };
-    }
-    if (handle !== undefined) {
-      const item = items.find((entry) => entry.handle === handle) ?? null;
-      if (item === null) {
-        return { refused: "target_not_found" };
-      }
-      return {
-        bound: {
-          recordId: item.recordId,
-          status: item.status,
-          snippet: item.snippet,
-        },
-      };
-    }
-    if (items.length === 1 && items[0] !== undefined) {
-      const only = items[0];
-      return {
-        bound: {
-          recordId: only.recordId,
-          status: only.status,
-          snippet: only.snippet,
-        },
-      };
-    }
-    return {
-      refused: "needs_clarification",
-      candidates: items.map((entry) => ({
-        handle: entry.handle,
-        snippet: entry.snippet,
-        status: entry.status as "active" | "retired",
-      })),
-    };
-  }
-
-  /** Fresh `record.get` before staging (rejects superseded/stale targets). */
-  async function freshRecordForStaging(
-    recordId: string,
-    signal?: AbortSignal,
-  ): Promise<
-    | { readonly current: NonNullable<ReturnType<typeof parseRecordDetail>> }
-    | { readonly failed: "target_not_found" | "service_unavailable" }
-  > {
-    let envelope: MemoryCliEnvelope;
-    try {
-      envelope = await cliCall(
-        address,
-        "record.get",
-        { id: recordId, scope },
-        undefined,
-        { ...(signal !== undefined ? { signal } : {}) },
-      );
-    } catch {
-      return { failed: "service_unavailable" };
-    }
-    if (!envelope.ok) {
-      // NOT_FOUND / FORBIDDEN_SCOPE / BAD_REQUEST: the target cannot be
-      // managed (never guessed, never rebound). TIMEOUT/STORE_UNAVAILABLE
-      // are transient: surface unavailable so the caller retries same-key.
-      if (
-        envelope.code === "TIMEOUT" ||
-        envelope.code === "STORE_UNAVAILABLE"
-      ) {
-        return { failed: "service_unavailable" };
-      }
-      return { failed: "target_not_found" };
-    }
-    const parsed = parseRecordDetail(envelope.data);
-    if (parsed === null || parsed.scope !== scope) {
-      return { failed: "target_not_found" };
-    }
-    return { current: parsed };
-  }
-
   async function searchMemories(input: {
     sessionId: string;
     /** Null for a run-less (view-only) search in a session with no Run. */
@@ -3873,6 +3570,7 @@ export function createMemoryService(
     // Confirmation detail is a trusted UI read: the exact selected handle
     // binds (multi-candidate searches keep every handle resolvable).
     const resolved = resolveManagementTarget(
+      managementContext,
       input.sessionId,
       input.searchId,
       input.handle,
@@ -3881,7 +3579,10 @@ export function createMemoryService(
     if ("refused" in resolved) {
       throw new MemoryManageError("target_not_found");
     }
-    const fresh = await freshRecordForStaging(resolved.bound.recordId);
+    const fresh = await freshRecordForStaging(
+      managementContext,
+      resolved.bound.recordId,
+    );
     if ("failed" in fresh) {
       throw new MemoryManageError(fresh.failed);
     }
@@ -3912,490 +3613,6 @@ export function createMemoryService(
   /* Conversation-memory graph (explicit read-only projection)        */
   /* ---------------------------------------------------------------- */
 
-  function parseGraphVersion(
-    data: Record<string, unknown> | null,
-  ): string | null {
-    if (data === null) {
-      return null;
-    }
-    const version = data.version;
-    // Real remind `graph.version` is an OPAQUE STRING token (e.g.
-    // `o12:r40.7:a91:e3.2.2026-10-21...`). Companion must never parse its
-    // internals: it only compares it for cache freshness and passes it
-    // through. Malformed/oversized/control-bearing tokens fail closed.
-    if (
-      typeof version !== "string" ||
-      version.length < 1 ||
-      version.length > 256 ||
-      hasControlCode(version)
-    ) {
-      return null;
-    }
-    return version;
-  }
-
-  function parseRawGraphNode(value: unknown): RawGraphNode | null {
-    if (!isRecord(value)) {
-      return null;
-    }
-    const { id, label, status, kind } = value as {
-      id?: unknown;
-      label?: unknown;
-      status?: unknown;
-      kind?: unknown;
-    };
-    if (
-      typeof id !== "string" ||
-      id.length < 1 ||
-      id.length > 256 ||
-      hasControlCode(id) ||
-      typeof label !== "string" ||
-      label.length < 1 ||
-      countCodePoints(label) > MEMORY_GRAPH_LABEL_MAX_CP ||
-      (status !== "active" && status !== "retired") ||
-      typeof kind !== "string" ||
-      kind.length < 1 ||
-      kind.length > 64 ||
-      hasControlCode(kind)
-    ) {
-      return null;
-    }
-    return {
-      id,
-      label,
-      status,
-      kind,
-      // Topics are additive metadata: invalid entries are dropped one by
-      // one; an invalid/absent list leaves the node valid with no topics.
-      topics: normalizeTopics((value as { topics?: unknown }).topics),
-      // Created-at is display metadata only: a non-canonical value is
-      // omitted rather than re-rendered (same rule as recall items).
-      ...(isCanonicalIsoInstant((value as { createdAt?: unknown }).createdAt)
-        ? { createdAt: (value as { createdAt: string }).createdAt }
-        : {}),
-    };
-  }
-
-  function parseRawGraphEdge(value: unknown): RawGraphEdge | null {
-    if (!isRecord(value)) {
-      return null;
-    }
-    const { from, to, kind } = value as {
-      from?: unknown;
-      to?: unknown;
-      kind?: unknown;
-    };
-    if (
-      typeof from !== "string" ||
-      from.length < 1 ||
-      from.length > 256 ||
-      hasControlCode(from) ||
-      typeof to !== "string" ||
-      to.length < 1 ||
-      to.length > 256 ||
-      hasControlCode(to) ||
-      (kind !== "related" && kind !== "consolidation" && kind !== "similar")
-    ) {
-      return null;
-    }
-    return { from, to, kind };
-  }
-
-  function dedupeRawGraphNodes(nodes: RawGraphNode[]): {
-    nodes: RawGraphNode[];
-    truncated: boolean;
-  } {
-    const out: RawGraphNode[] = [];
-    const seen = new Set<string>();
-    let truncated = false;
-    for (const node of nodes) {
-      if (seen.has(node.id)) {
-        continue;
-      }
-      if (out.length >= MEMORY_GRAPH_NODE_MAX) {
-        truncated = true;
-        break;
-      }
-      seen.add(node.id);
-      out.push(node);
-    }
-    return { nodes: out, truncated };
-  }
-
-  function boundRawGraphEdges(
-    edges: RawGraphEdge[],
-    nodeIds: ReadonlySet<string>,
-  ): { edges: RawGraphEdge[]; truncated: boolean } {
-    const out: RawGraphEdge[] = [];
-    const seen = new Set<string>();
-    let truncated = false;
-    for (const edge of edges) {
-      if (!nodeIds.has(edge.from) || !nodeIds.has(edge.to)) {
-        continue;
-      }
-      // Similar edges are semantically undirected: dedupe the pair
-      // regardless of which endpoint listed it (graph.page lists only the
-      // smaller endpoint, local graph may emit either direction).
-      const key =
-        edge.kind === "similar"
-          ? `similar\u0000${[edge.from, edge.to].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)).join("\u0000")}`
-          : `${edge.from}\u0000${edge.to}\u0000${edge.kind}`;
-      if (seen.has(key)) {
-        continue;
-      }
-      if (out.length >= MEMORY_GRAPH_EDGE_MAX) {
-        truncated = true;
-        break;
-      }
-      seen.add(key);
-      out.push(edge);
-    }
-    return { edges: out, truncated };
-  }
-
-  function parseGraphPage(data: Record<string, unknown> | null): {
-    nodes: RawGraphNode[];
-    edges: RawGraphEdge[];
-    nextCursor: string | null;
-    version: string;
-  } | null {
-    if (data === null || !Array.isArray(data.nodes)) {
-      return null;
-    }
-    const version = parseGraphVersion(data);
-    if (version === null) {
-      return null;
-    }
-    const rawCursor = data.nextCursor;
-    let nextCursor: string | null = null;
-    if (rawCursor !== undefined && rawCursor !== null) {
-      if (
-        typeof rawCursor !== "string" ||
-        rawCursor.length < 1 ||
-        rawCursor.length > 512 ||
-        hasControlCode(rawCursor)
-      ) {
-        return null;
-      }
-      nextCursor = rawCursor;
-    }
-    const nodes: RawGraphNode[] = [];
-    const edges: RawGraphEdge[] = [];
-    for (const value of data.nodes) {
-      const node = parseRawGraphNode(value);
-      if (node === null) {
-        // Fail closed per node: one malformed node is skipped whole (it
-        // never contributes a node or edges), the page still parses.
-        continue;
-      }
-      nodes.push(node);
-      const rawOut = isRecord(value) ? value.out : undefined;
-      if (Array.isArray(rawOut)) {
-        for (const out of rawOut) {
-          // Real `graph.page` emits adjacency edges as `{to, kind}` (the
-          // source is the containing node), never raw `{from,to}` pairs.
-          const edge = parseRawGraphEdge(
-            isRecord(out) ? { ...out, from: node.id } : out,
-          );
-          if (edge !== null) {
-            edges.push(edge);
-          }
-        }
-      }
-    }
-    return { nodes, edges, nextCursor, version };
-  }
-
-  function parseGraphLocal(data: Record<string, unknown> | null): {
-    center: string | null;
-    nodes: RawGraphNode[];
-    edges: RawGraphEdge[];
-    version: string;
-    truncated: boolean;
-  } | null {
-    if (data === null || !Array.isArray(data.nodes)) {
-      return null;
-    }
-    const version = parseGraphVersion(data);
-    if (version === null) {
-      return null;
-    }
-    let center: string | null = null;
-    if (data.center !== undefined && data.center !== null) {
-      if (
-        typeof data.center !== "string" ||
-        data.center.length < 1 ||
-        data.center.length > 256 ||
-        hasControlCode(data.center)
-      ) {
-        return null;
-      }
-      center = data.center;
-    }
-    const nodes: RawGraphNode[] = [];
-    for (const value of data.nodes) {
-      const node = parseRawGraphNode(value);
-      if (node !== null) {
-        nodes.push(node);
-      }
-    }
-    const edges: RawGraphEdge[] = [];
-    if (Array.isArray(data.edges)) {
-      for (const value of data.edges) {
-        const edge = parseRawGraphEdge(value);
-        if (edge !== null) {
-          edges.push(edge);
-        }
-      }
-    }
-    return {
-      center,
-      nodes,
-      edges,
-      version,
-      truncated: data.truncated === true,
-    };
-  }
-
-  async function callGraphCli(
-    op: "graph.local" | "graph.page" | "graph.version",
-    params: Record<string, unknown>,
-    signal?: AbortSignal,
-  ): Promise<MemoryCliEnvelope> {
-    try {
-      return await cliCall(address, op, params, undefined, {
-        ...(signal !== undefined ? { signal } : {}),
-      });
-    } catch {
-      throw new MemoryManageError("service_unavailable");
-    }
-  }
-
-  /**
-   * Fixed graph failure mapping: an old remind that does not know the graph
-   * ops answers BAD_REQUEST -> distinct `memory_graph_unavailable` (routes
-   * render 503); transient store/timeout failures stay service_unavailable;
-   * other local failures fail closed as target_not_found.
-   */
-  function graphFailure(
-    envelope: MemoryCliEnvelope,
-    fallback: "target_not_found" | "service_unavailable",
-  ): never {
-    if (envelope.code === "BAD_REQUEST") {
-      throw new MemoryManageError("memory_graph_unavailable");
-    }
-    if (envelope.code === "TIMEOUT") {
-      log("warn", "memory_graph_cli_timeout");
-      throw new MemoryManageError("service_unavailable");
-    }
-    if (envelope.code === "STORE_UNAVAILABLE") {
-      log("warn", "memory_graph_store_unavailable");
-      throw new MemoryManageError("service_unavailable");
-    }
-    throw new MemoryManageError(fallback);
-  }
-
-  async function fetchGlobalGraph(input: {
-    includeRetired: boolean;
-    signal?: AbortSignal;
-  }): Promise<{
-    version: string;
-    nodes: RawGraphNode[];
-    edges: RawGraphEdge[];
-    truncated: boolean;
-  }> {
-    for (let attempt = 1; ; attempt += 1) {
-      const out = await readGlobalGraph(input);
-      if (out !== null) {
-        return out;
-      }
-      log("warn", "memory_graph_version_drift", { attempt });
-      if (attempt >= MEMORY_GRAPH_VERSION_ATTEMPTS) {
-        throw new MemoryManageError("service_unavailable");
-      }
-    }
-  }
-
-  /**
-   * One global read. Returns null when the store changed between the
-   * version probe and a page (caller re-reads instead of surfacing 503).
-   */
-  async function readGlobalGraph(input: {
-    includeRetired: boolean;
-    signal?: AbortSignal;
-  }): Promise<{
-    version: string;
-    nodes: RawGraphNode[];
-    edges: RawGraphEdge[];
-    truncated: boolean;
-  } | null> {
-    const versionEnvelope = await callGraphCli(
-      "graph.version",
-      { scope },
-      input.signal,
-    );
-    if (!versionEnvelope.ok) {
-      graphFailure(versionEnvelope, "service_unavailable");
-    }
-    const version = parseGraphVersion(versionEnvelope.data);
-    if (version === null) {
-      throw new MemoryManageError("service_unavailable");
-    }
-    const cacheKey = `${scope}\u0000${input.includeRetired ? "1" : "0"}`;
-    const cached = graphCache.get(cacheKey);
-    if (cached !== undefined && cached.version === version) {
-      return cached;
-    }
-
-    const nodes: RawGraphNode[] = [];
-    const rawEdges: RawGraphEdge[] = [];
-    const nodeIds = new Set<string>();
-    let cursor: string | undefined;
-    let truncated = false;
-    let pages = 0;
-    for (;;) {
-      throwIfStagingCancelled(input.signal);
-      pages += 1;
-      if (pages > MEMORY_GRAPH_PAGE_MAX) {
-        throw new MemoryManageError("service_unavailable");
-      }
-      const params: Record<string, unknown> = {
-        scope,
-        includeRetired: input.includeRetired,
-        limit: graphPageLimit,
-      };
-      if (cursor !== undefined) {
-        params.cursor = cursor;
-      }
-      const envelope = await callGraphCli("graph.page", params, input.signal);
-      if (!envelope.ok) {
-        graphFailure(envelope, "service_unavailable");
-      }
-      const page = parseGraphPage(envelope.data);
-      if (page === null) {
-        throw new MemoryManageError("service_unavailable");
-      }
-      if (page.version !== version) {
-        return null;
-      }
-      for (const node of page.nodes) {
-        if (nodeIds.has(node.id)) {
-          continue;
-        }
-        if (nodes.length >= MEMORY_GRAPH_NODE_MAX) {
-          truncated = true;
-          break;
-        }
-        nodeIds.add(node.id);
-        nodes.push(node);
-      }
-      rawEdges.push(...page.edges);
-      if (truncated) {
-        break;
-      }
-      if (nodes.length >= MEMORY_GRAPH_NODE_MAX) {
-        if (page.nextCursor !== null) {
-          truncated = true;
-        }
-        break;
-      }
-      if (page.nextCursor === null) {
-        break;
-      }
-      if (page.nextCursor === cursor) {
-        throw new MemoryManageError("service_unavailable");
-      }
-      cursor = page.nextCursor;
-    }
-    throwIfStagingCancelled(input.signal);
-    const boundedEdges = boundRawGraphEdges(rawEdges, nodeIds);
-    truncated = truncated || boundedEdges.truncated;
-    const entry = {
-      version,
-      nodes,
-      edges: boundedEdges.edges,
-      truncated,
-    };
-    graphCache.set(cacheKey, entry);
-    return entry;
-  }
-
-  function mintGraphProjection(input: {
-    sessionId: string;
-    runId: string | null;
-    scope: "global" | "local";
-    version: string;
-    center: string | null;
-    nodes: RawGraphNode[];
-    edges: RawGraphEdge[];
-    truncated: boolean;
-  }): MemoryGraphResult {
-    let searchId: string;
-    let minted: ReturnType<typeof repo.mintMemoryGraphItems>;
-    try {
-      searchId = repo.getOrCreateMemoryGraphSearch(
-        {
-          searchId: randomUUID(),
-          sessionId: input.sessionId,
-          runId: input.runId,
-          scope,
-        },
-        { now: now() },
-      );
-      minted = repo.mintMemoryGraphItems(
-        {
-          searchId,
-          items: input.nodes.map((node) => ({
-            recordId: node.id,
-            status: node.status,
-            snippet: node.label,
-          })),
-        },
-        { now: now() },
-      );
-    } catch {
-      throw new MemoryManageError("service_unavailable");
-    }
-    const handleByRecordId = new Map<string, string>();
-    for (const item of minted) {
-      handleByRecordId.set(item.recordId, item.handle);
-    }
-    const nodes: MemoryGraphNodeResult[] = input.nodes.map((node, index) => {
-      const mintedItem = minted[index];
-      const handle = mintedItem?.handle ?? handleByRecordId.get(node.id) ?? "";
-      return {
-        handle,
-        label: node.label,
-        status: node.status,
-        kind: node.kind,
-        ...(node.topics.length > 0 ? { topics: node.topics } : {}),
-        ...(node.createdAt !== undefined ? { createdAt: node.createdAt } : {}),
-      };
-    });
-    const edges: MemoryGraphEdgeResult[] = [];
-    for (const edge of input.edges) {
-      const from = handleByRecordId.get(edge.from);
-      const to = handleByRecordId.get(edge.to);
-      if (from === undefined || to === undefined) {
-        continue;
-      }
-      edges.push({ from, to, kind: edge.kind });
-    }
-    const center =
-      input.center === null
-        ? null
-        : (handleByRecordId.get(input.center) ?? null);
-    return {
-      searchId,
-      version: input.version,
-      scope: input.scope,
-      center,
-      nodes,
-      edges: edges.slice(0, MEMORY_GRAPH_EDGE_MAX),
-      truncated: input.truncated,
-    };
-  }
-
   async function getMemoryGraphGlobal(
     sessionId: string,
     input: {
@@ -4404,23 +3621,13 @@ export function createMemoryService(
       signal?: AbortSignal;
     },
   ): Promise<MemoryGraphResult> {
-    return trackGraphRead(input.signal, async (signal) => {
-      const raw = await fetchGlobalGraph({
+    return trackGraphRead(input.signal, (signal) =>
+      readMemoryGraphGlobal(graphContext, sessionId, {
         includeRetired: input.includeRetired === true,
-        signal,
-      });
-      throwIfStagingCancelled(signal);
-      return mintGraphProjection({
-        sessionId,
         runId: input.runId,
-        scope: "global",
-        version: raw.version,
-        center: null,
-        nodes: raw.nodes,
-        edges: raw.edges,
-        truncated: raw.truncated,
-      });
-    });
+        signal,
+      }),
+    );
   }
 
   async function getMemoryGraphLocal(
@@ -4437,327 +3644,20 @@ export function createMemoryService(
     if (depth !== 1 && depth !== 2) {
       throw new MemoryManageError("validation_error");
     }
-    return trackGraphRead(input.signal, async (signal) => {
-      throwIfStagingCancelled(signal);
-      // Resolve through the SAME session-bound snapshot path as detail:
-      // a handle is valid only in the session whose search created it, and
-      // the record id is the historical snapshot target (never rebound).
-      const resolved = resolveManagementTarget(
-        sessionId,
-        input.searchId,
-        input.handle,
-        true,
-      );
-      if ("refused" in resolved) {
-        throw new MemoryManageError("target_not_found");
-      }
-      const envelope = await callGraphCli(
-        "graph.local",
-        { scope, id: resolved.bound.recordId, depth },
-        signal,
-      );
-      if (!envelope.ok) {
-        graphFailure(envelope, "target_not_found");
-      }
-      const parsed = parseGraphLocal(envelope.data);
-      if (parsed === null) {
-        throw new MemoryManageError("service_unavailable");
-      }
-      const bounded = dedupeRawGraphNodes(parsed.nodes);
-      const nodeIds = new Set(bounded.nodes.map((node) => node.id));
-      const boundedEdges = boundRawGraphEdges(parsed.edges, nodeIds);
-      throwIfStagingCancelled(signal);
-      return mintGraphProjection({
-        sessionId,
+    return trackGraphRead(input.signal, (signal) =>
+      readMemoryGraphLocal(graphContext, sessionId, {
+        searchId: input.searchId,
+        handle: input.handle,
+        depth,
         runId: input.runId,
-        scope: "local",
-        version: parsed.version,
-        center: parsed.center,
-        nodes: bounded.nodes,
-        edges: boundedEdges.edges,
-        truncated:
-          parsed.truncated || bounded.truncated || boundedEdges.truncated,
-      });
-    });
-  }
-
-  /* ---------------------------------------------------------------- */
-  /* Episodic reference pages (read-only summaries)                   */
-  /* ---------------------------------------------------------------- */
-
-  async function callEpisodeCli(
-    op: "episode.list" | "episode.windows",
-    params: Record<string, unknown>,
-  ): Promise<MemoryCliEnvelope> {
-    try {
-      return await cliCall(address, op, params, undefined);
-    } catch {
-      throw new MemoryManageError("service_unavailable");
-    }
-  }
-
-  function clampEpisodeLimit(
-    value: number | undefined,
-    fallback: number,
-  ): number {
-    if (value === undefined || !Number.isFinite(value)) {
-      return fallback;
-    }
-    return Math.min(Math.max(Math.trunc(value), 1), 50);
-  }
-
-  function parseEpisodeCursor(
-    value: unknown,
-  ):
-    | { readonly ok: true; readonly value: string | null }
-    | { readonly ok: false } {
-    if (value === undefined || value === null) {
-      return { ok: true, value: null };
-    }
-    if (
-      typeof value !== "string" ||
-      value.length < 1 ||
-      value.length > 512 ||
-      hasControlCode(value)
-    ) {
-      return { ok: false };
-    }
-    return { ok: true, value };
-  }
-
-  function parseEpisodeItem(value: unknown): MemoryEpisodeItemResult | null {
-    if (!isRecord(value)) {
-      return null;
-    }
-    const {
-      episodeKey,
-      startAt,
-      endAt,
-      eventCount,
-      summarySnippet,
-      summaryTruncated,
-      stale,
-    } = value;
-    if (
-      typeof episodeKey !== "string" ||
-      episodeKey.length < 1 ||
-      episodeKey.length > 256 ||
-      hasControlCode(episodeKey) ||
-      !isCanonicalIsoInstant(startAt) ||
-      !isCanonicalIsoInstant(endAt) ||
-      typeof eventCount !== "number" ||
-      !Number.isSafeInteger(eventCount) ||
-      eventCount < 0 ||
-      typeof summarySnippet !== "string" ||
-      typeof summaryTruncated !== "boolean" ||
-      typeof stale !== "boolean"
-    ) {
-      return null;
-    }
-    return {
-      episodeKey,
-      startAt,
-      endAt,
-      eventCount,
-      summarySnippet,
-      summaryTruncated,
-      stale,
-    };
-  }
-
-  function parseEpisodeWindow(
-    value: unknown,
-  ): MemoryEpisodeWindowResult | null {
-    if (!isRecord(value) || !isRecord(value.span)) {
-      return null;
-    }
-    const { start, end } = value.span;
-    if (
-      typeof start !== "number" ||
-      !Number.isSafeInteger(start) ||
-      start < 0 ||
-      typeof end !== "number" ||
-      !Number.isSafeInteger(end) ||
-      end < 0 ||
-      typeof value.snippet !== "string" ||
-      typeof value.truncated !== "boolean"
-    ) {
-      return null;
-    }
-    return {
-      spanStart: start,
-      spanEnd: end,
-      snippet: value.snippet,
-      truncated: value.truncated,
-    };
-  }
-
-  function parseEpisodeListPage(
-    data: Record<string, unknown> | null,
-  ): MemoryEpisodesResult | null {
-    if (data === null || !Array.isArray(data.items)) {
-      return null;
-    }
-    const cursor = parseEpisodeCursor(data.nextCursor);
-    if (!cursor.ok) {
-      return null;
-    }
-    const items: MemoryEpisodeItemResult[] = [];
-    for (const value of data.items) {
-      const item = parseEpisodeItem(value);
-      if (item === null) {
-        return null;
-      }
-      items.push(item);
-    }
-    return { items, nextCursor: cursor.value };
-  }
-
-  function parseEpisodeWindowsPage(
-    data: Record<string, unknown> | null,
-  ): MemoryEpisodeWindowsResult | null {
-    if (data === null || !Array.isArray(data.items)) {
-      return null;
-    }
-    const cursor = parseEpisodeCursor(data.nextCursor);
-    if (!cursor.ok) {
-      return null;
-    }
-    const items: MemoryEpisodeWindowResult[] = [];
-    for (const value of data.items) {
-      const item = parseEpisodeWindow(value);
-      if (item === null) {
-        return null;
-      }
-      items.push(item);
-    }
-    return { items, nextCursor: cursor.value };
-  }
-
-  async function getMemoryEpisodes(input: {
-    limit?: number;
-    cursor?: string;
-  }): Promise<MemoryEpisodesResult> {
-    const params: Record<string, unknown> = {
-      scope,
-      kind: "session",
-      limit: clampEpisodeLimit(input.limit, 20),
-    };
-    if (input.cursor !== undefined) {
-      params.cursor = input.cursor;
-    }
-    const envelope = await callEpisodeCli("episode.list", params);
-    if (!envelope.ok) {
-      throw new MemoryManageError("service_unavailable");
-    }
-    const page = parseEpisodeListPage(envelope.data);
-    if (page === null) {
-      throw new MemoryManageError("service_unavailable");
-    }
-    return page;
-  }
-
-  async function getMemoryEpisodeWindows(input: {
-    episodeKey: string;
-    limit?: number;
-    cursor?: string;
-  }): Promise<MemoryEpisodeWindowsResult> {
-    const params: Record<string, unknown> = {
-      scope,
-      kind: "session",
-      episodeKey: input.episodeKey,
-      limit: clampEpisodeLimit(input.limit, 50),
-    };
-    if (input.cursor !== undefined) {
-      params.cursor = input.cursor;
-    }
-    const envelope = await callEpisodeCli("episode.windows", params);
-    if (!envelope.ok) {
-      throw new MemoryManageError("service_unavailable");
-    }
-    const page = parseEpisodeWindowsPage(envelope.data);
-    if (page === null) {
-      throw new MemoryManageError("service_unavailable");
-    }
-    return page;
-  }
-
-  /**
-   * Shared request-identity prefix for staging AND draining replays: body
-   * validation + trusted snapshot resolution + the immutable request hash
-   * (session/scope/action/target/body, no mutable live fields). The
-   * draining path reuses this exact computation so a same-key request with
-   * drifted content is a 409 there too, never a silent "deduplicated"
-   * replay of a different mutation.
-   */
-  function resolveStagingIdentity(input: {
-    kind: "record.correct" | "record.retire" | "record.reactivate";
-    sessionId: string;
-    searchId: string;
-    handle?: string;
-    correctionBody?: string;
-    trustedSelection?: boolean;
-  }):
-    | {
-        readonly ok: true;
-        readonly recordId: string;
-        readonly requestHash: string;
-      }
-    | {
-        readonly ok: false;
-        readonly code:
-          | "validation_error"
-          | "needs_clarification"
-          | "target_not_found";
-        readonly candidates?: readonly MemorySearchHit[];
-      } {
-    if (
-      input.kind === "record.correct" &&
-      (input.correctionBody === undefined ||
-        countCodePoints(input.correctionBody) < 1 ||
-        countCodePoints(input.correctionBody) > MEMORY_CORRECTION_BODY_MAX_CP)
-    ) {
-      return { ok: false, code: "validation_error" };
-    }
-    if (input.kind !== "record.correct" && input.correctionBody !== undefined) {
-      return { ok: false, code: "validation_error" };
-    }
-    const resolved = resolveManagementTarget(
-      input.sessionId,
-      input.searchId,
-      input.handle,
-      input.trustedSelection === true,
-    );
-    if ("refused" in resolved) {
-      return resolved.refused === "needs_clarification"
-        ? {
-            ok: false,
-            code: "needs_clarification",
-            candidates: resolved.candidates ?? [],
-          }
-        : { ok: false, code: "target_not_found" };
-    }
-    const reasonCode =
-      input.kind === "record.retire"
-        ? MEMORY_RETIRE_REASON
-        : input.kind === "record.reactivate"
-          ? MEMORY_REACTIVATE_REASON
-          : undefined;
-    return {
-      ok: true,
-      recordId: resolved.bound.recordId,
-      requestHash: requestHashForManagement({
-        kind: input.kind,
-        sessionId: input.sessionId,
-        scope,
-        recordId: resolved.bound.recordId,
-        ...(input.correctionBody !== undefined
-          ? { body: input.correctionBody }
-          : {}),
-        ...(reasonCode !== undefined ? { reasonCode } : {}),
+        signal,
       }),
-    };
+    );
   }
+
+  /* ---------------------------------------------------------------- */
+  /* Explicit staged mutations (pendingStagings tracked in closure)   */
+  /* ---------------------------------------------------------------- */
 
   async function stageMemoryMutation(input: {
     sessionId: string;
@@ -4770,439 +3670,11 @@ export function createMemoryService(
     signal?: AbortSignal;
     trustedSelection?: boolean;
   }): Promise<MemoryStageOutcome> {
-    const trusted = input.trustedSelection === true;
     pendingStagings += 1;
     try {
-      throwIfStagingCancelled(input.signal);
-      if (!isUuidLike(input.idempotencyKey)) {
-        return { ok: false, code: "validation_error" };
-      }
-      const key = input.idempotencyKey.toLowerCase();
-      const identity = resolveStagingIdentity({
-        kind: input.kind,
-        sessionId: input.sessionId,
-        searchId: input.searchId,
-        ...(input.handle !== undefined ? { handle: input.handle } : {}),
-        ...(input.correctionBody !== undefined
-          ? { correctionBody: input.correctionBody }
-          : {}),
-        trustedSelection: trusted,
-      });
-      if (!identity.ok) {
-        return identity.code === "needs_clarification"
-          ? {
-              ok: false,
-              code: identity.code,
-              candidates: identity.candidates ?? [],
-            }
-          : { ok: false, code: identity.code };
-      }
-      // Immutable request identity (session/scope/action/target/body — NO
-      // mutable live fields such as the fresh revision): the same key with
-      // the same body replays the ORIGINAL stored status even after the
-      // target state moved on; a drifted body is a 409. This lookup runs
-      // BEFORE the live `record.get` + actionability gate so an exact
-      // replay after a successful correct can never fail as superseded.
-      const requestHash = identity.requestHash;
-      try {
-        const existing = repo.getMemoryOperationByKey(key);
-        if (existing !== null) {
-          if (existing.requestHash !== requestHash) {
-            return { ok: false, code: "idempotency_conflict" };
-          }
-          if (
-            existing.sessionId !== input.sessionId ||
-            existing.kind !== input.kind ||
-            existing.recordId !== identity.recordId
-          ) {
-            return { ok: false, code: "idempotency_conflict" };
-          }
-          return {
-            ok: true,
-            operationId: existing.id,
-            status: existing.status,
-            deduplicated: true,
-          };
-        }
-      } catch {
-        return { ok: false, code: "service_unavailable" };
-      }
-      // Live freshness gate AFTER the replay lookup: the fresh `record.get`
-      // (with the caller's AbortSignal forwarded) rejects superseded/stale
-      // targets for NEW keys only; replays above already returned.
-      let fresh: Awaited<ReturnType<typeof freshRecordForStaging>>;
-      try {
-        fresh = await freshRecordForStaging(identity.recordId, input.signal);
-      } catch {
-        return { ok: false, code: "service_unavailable" };
-      }
-      // Cooperative cancellation: recheck aborted/stopped immediately after
-      // the awaited read and again right before the atomic stage — never
-      // stage post-stop or post-abort work.
-      try {
-        throwIfStagingCancelled(input.signal);
-      } catch {
-        throw new MemoryManageCancelled();
-      }
-      if ("failed" in fresh) {
-        return { ok: false, code: fresh.failed };
-      }
-      const current = fresh.current;
-      // Authoritative run recheck for the model (untrusted) path: the
-      // staging run must still exist in this session after the awaited
-      // read; a vanished/foreign run fails closed with no staging.
-      try {
-        const stagingRun = repo.getRun(input.runId);
-        if (stagingRun.sessionId !== input.sessionId) {
-          return { ok: false, code: "target_not_found" };
-        }
-        if (!trusted) {
-          const status = stagingRun.status;
-          if (
-            status !== "queued" &&
-            status !== "running" &&
-            status !== "cancel_requested" &&
-            status !== "completed"
-          ) {
-            throw new MemoryManageCancelled();
-          }
-        }
-      } catch (error) {
-        if (error instanceof MemoryManageCancelled) {
-          throw error;
-        }
-        return { ok: false, code: "target_not_found" };
-      }
-      // Actionable-state gate (fresh read, never the snapshot): corrections
-      // require a live `active` record (a retired/superseded/archived base is
-      // a state conflict, never silently rebound); retire requires `active`
-      // (already-retired replays stay idempotent through the CLI); reactivate
-      // requires `retired` (already-active replays stay idempotent).
-      if (input.kind === "record.correct" && current.status !== "active") {
-        return { ok: false, code: "state_conflict" };
-      }
-      if (
-        input.kind === "record.retire" &&
-        current.status !== "active" &&
-        current.status !== "retired"
-      ) {
-        return { ok: false, code: "state_conflict" };
-      }
-      if (
-        input.kind === "record.reactivate" &&
-        current.status !== "retired" &&
-        current.status !== "active"
-      ) {
-        return { ok: false, code: "state_conflict" };
-      }
-      // Final pre-stage gate: no post-stop/post-abort writes — the atomic
-      // repository stage below is synchronous, so this check stands
-      // immediately before it.
-      try {
-        throwIfStagingCancelled(input.signal);
-      } catch {
-        throw new MemoryManageCancelled();
-      }
-      const at = now();
-      try {
-        if (input.kind === "record.correct") {
-          return await stageCorrection({
-            sessionId: input.sessionId,
-            runId: input.runId,
-            recordId: identity.recordId,
-            body: input.correctionBody as string,
-            revision: current.revision,
-            key,
-            requestHash,
-            searchId: input.searchId,
-            handle: input.handle ?? null,
-            at,
-            ...(input.signal !== undefined ? { signal: input.signal } : {}),
-          });
-        }
-        const reasonCode =
-          input.kind === "record.retire"
-            ? MEMORY_RETIRE_REASON
-            : MEMORY_REACTIVATE_REASON;
-        const jobKey =
-          input.kind === "record.retire"
-            ? stableMemoryJobKey("retire", key)
-            : stableMemoryJobKey("reactivate", key);
-        const params =
-          input.kind === "record.retire"
-            ? { id: identity.recordId, scope, reasonCode }
-            : { id: identity.recordId, scope, reasonCode };
-        const requestJson = JSON.stringify({ op: input.kind, params });
-        const staged = repo.stageMemoryMutationAtomic(
-          {
-            jobKind: input.kind,
-            jobSessionId: input.sessionId,
-            jobRunId: input.runId,
-            jobScope: scope,
-            jobKey,
-            requestJson,
-            operation: {
-              kind: input.kind,
-              sessionId: input.sessionId,
-              runId: input.runId,
-              searchId: input.searchId,
-              handle: input.handle ?? null,
-              recordId: identity.recordId,
-              revision: current.revision,
-              idempotencyKey: key,
-              requestHash,
-            },
-          },
-          { now: at },
-        );
-        return {
-          ok: true,
-          operationId: staged.operation.id,
-          status: staged.operation.status,
-          deduplicated: staged.deduplicated,
-        };
-      } catch (error) {
-        if (error instanceof MemoryManageCancelled) {
-          throw error;
-        }
-        // IdempotencyConflictError carries request-specific state, so detect
-        // by its fixed class name (no values): same key + drifted body, or
-        // a preexisting outbox payload with a different body.
-        if (
-          typeof error === "object" &&
-          error !== null &&
-          (error as { name?: unknown }).name === "IdempotencyConflictError"
-        ) {
-          return { ok: false, code: "idempotency_conflict" };
-        }
-        return { ok: false, code: "service_unavailable" };
-      }
+      return await stageMemoryMutationWithContext(managementContext, input);
     } finally {
       pendingStagings -= 1;
-    }
-  }
-
-  /**
-   * Stage a correction as a NEW raw source event first (the user's actual
-   * replacement, stable provenance + stable event id), chained to the real
-   * `record.correct`. The operation row starts bound to the event job and
-   * is rebound to the correct job when the event acks.
-   */
-  async function stageCorrection(input: {
-    sessionId: string;
-    runId: string;
-    recordId: string;
-    body: string;
-    revision: number;
-    key: string;
-    requestHash: string;
-    searchId: string;
-    handle: string | null;
-    at: number;
-    signal?: AbortSignal;
-  }): Promise<MemoryStageOutcome> {
-    throwIfStagingCancelled(input.signal);
-    let turnId: string;
-    try {
-      const run = repo.getRun(input.runId);
-      if (run.sessionId !== input.sessionId) {
-        return { ok: false, code: "target_not_found" };
-      }
-      turnId = run.turnId;
-    } catch {
-      return { ok: false, code: "target_not_found" };
-    }
-    const compactKey = input.key.replace(/-/g, "");
-    const sourceEventId = `evt-${compactKey}`;
-    const eventJobKey = stableMemoryJobKey("correct-event", input.key);
-    const correctJobKey = stableMemoryJobKey("correct", input.key);
-    const observedAt = new Date(input.at).toISOString();
-    const provenance = {
-      source: MEMORY_PROVENANCE_SOURCE,
-      observedAt,
-    };
-    const eventBody = sliceCodePoints(input.body, MEMORY_EVENT_BODY_MAX_CP);
-    try {
-      throwIfStagingCancelled(input.signal);
-      // Single atomic transaction: the source event job + the operation
-      // row commit together with payload-identity validation, so a crash
-      // can never leave a runnable write with no operation, and a drifted
-      // retry can never bind a new-body operation to an old payload.
-      const staged = repo.stageMemoryMutationAtomic(
-        {
-          jobKind: "event.append",
-          jobSessionId: input.sessionId,
-          jobRunId: input.runId,
-          jobScope: scope,
-          jobKey: eventJobKey,
-          requestJson: JSON.stringify({
-            op: "event.append",
-            params: {
-              eventId: sourceEventId,
-              sessionId: input.sessionId,
-              turnId,
-              body: eventBody,
-              provenance,
-              privacy: {
-                sensitivity: MEMORY_PRIVACY_SENSITIVITY_SENSITIVE,
-                origin: MEMORY_PRIVACY_ORIGIN_CONVERSATION,
-              },
-              scope,
-              runId: input.runId,
-              speaker: "user",
-            },
-            chain: {
-              correct: {
-                recordId: input.recordId,
-                body: input.body,
-                provenance,
-                sourceEventId,
-                correctJobKey,
-                clientKey: input.key,
-                sessionId: input.sessionId,
-                runId: input.runId,
-                turnId,
-              },
-            },
-          }),
-          jobTurnId: turnId,
-          operation: {
-            kind: "record.correct",
-            sessionId: input.sessionId,
-            runId: input.runId,
-            searchId: input.searchId,
-            handle: input.handle,
-            recordId: input.recordId,
-            revision: input.revision,
-            idempotencyKey: input.key,
-            requestHash: input.requestHash,
-          },
-        },
-        { now: input.at },
-      );
-      return {
-        ok: true,
-        operationId: staged.operation.id,
-        status: staged.operation.status,
-        deduplicated: staged.deduplicated,
-      };
-    } catch (error) {
-      if (error instanceof MemoryManageCancelled) {
-        throw error;
-      }
-      if (
-        typeof error === "object" &&
-        error !== null &&
-        (error as { name?: unknown }).name === "IdempotencyConflictError"
-      ) {
-        return { ok: false, code: "idempotency_conflict" };
-      }
-      return { ok: false, code: "service_unavailable" };
-    }
-  }
-
-  function getMemoryOperation(
-    sessionId: string,
-    operationId: string,
-  ): MemoryOperationStatus | null {
-    let row: ReturnType<typeof repo.getMemoryOperation>;
-    try {
-      row = repo.getMemoryOperation(operationId);
-    } catch {
-      return null;
-    }
-    if (row === null || row.sessionId !== sessionId) {
-      return null;
-    }
-    return {
-      operationId: row.id,
-      kind: row.kind,
-      recordRevision: row.revision,
-      status: row.status,
-    };
-  }
-
-  /**
-   * Per-run recall exposure for answer citations (`mN`): the exact snippet
-   * the model saw during ONE run. Session-bound (the exposure's session
-   * must match the request); cross-run/cross-session citations resolve to
-   * null so the UI fails closed instead of opening an unrelated explicit
-   * search's snapshot. Raw record/recall ids never leave this boundary.
-   */
-  function getMemoryRecallExposure(input: {
-    sessionId: string;
-    runId: string;
-    citation: string;
-  }): {
-    runId: string;
-    citation: string;
-    snippet: string;
-    revision: number | null;
-    kind: "user_fact" | "model_inference" | "summary" | "correction" | null;
-  } | null {
-    if (!/^m[1-9][0-9]*$/.test(input.citation)) {
-      return null;
-    }
-    let exposures: ReturnType<typeof repo.listMemoryExposures>;
-    try {
-      exposures = repo.listMemoryExposures(input.runId);
-    } catch {
-      return null;
-    }
-    const match = exposures.find(
-      (entry) =>
-        entry.citation === input.citation &&
-        entry.sessionId === input.sessionId,
-    );
-    if (match === undefined) {
-      return null;
-    }
-    return {
-      runId: input.runId,
-      citation: match.citation,
-      snippet: match.snippet,
-      // I04: provenance pinned at exposure time — a later correction is a
-      // new revision and never rewrites this cited snapshot.
-      revision: match.revision,
-      kind: match.kind,
-    };
-  }
-
-  /**
-   * Draining replay identity for one stored idempotency key: recompute the
-   * immutable request hash for the incoming (kind/body/target) with NO
-   * live read and NO staging, so the route replays only an exact match and
-   * answers 409 `idempotency_key_reused` on drifted content. Null when the
-   * request cannot be verified (validation/target failure): the route
-   * falls back to 503 without persisting anything.
-   */
-  function hashDrainingReplay(input: {
-    kind: "record.correct" | "record.retire" | "record.reactivate";
-    sessionId: string;
-    searchId: string;
-    handle?: string;
-    correctionBody?: string;
-  }): { requestHash: string; recordId: string } | null {
-    try {
-      const identity = resolveStagingIdentity({
-        kind: input.kind,
-        sessionId: input.sessionId,
-        searchId: input.searchId,
-        ...(input.handle !== undefined ? { handle: input.handle } : {}),
-        ...(input.correctionBody !== undefined
-          ? { correctionBody: input.correctionBody }
-          : {}),
-        trustedSelection: true,
-      });
-      if (!identity.ok) {
-        return null;
-      }
-      return {
-        requestHash: identity.requestHash,
-        recordId: identity.recordId,
-      };
-    } catch {
-      return null;
     }
   }
 
@@ -5311,11 +3783,14 @@ export function createMemoryService(
     getMemoryDetail,
     getMemoryGraphGlobal,
     getMemoryGraphLocal,
-    getMemoryEpisodes,
-    getMemoryEpisodeWindows,
+    getMemoryEpisodes: (input) => fetchMemoryEpisodes(episodeContext, input),
+    getMemoryEpisodeWindows: (input) =>
+      fetchMemoryEpisodeWindows(episodeContext, input),
     stageMemoryMutation,
-    getMemoryOperation,
-    getMemoryRecallExposure,
-    hashDrainingReplay,
+    getMemoryOperation: (sessionId, operationId) =>
+      getMemoryOperation(managementContext, sessionId, operationId),
+    getMemoryRecallExposure: (input) =>
+      getMemoryRecallExposure(managementContext, input),
+    hashDrainingReplay: (input) => hashDrainingReplay(managementContext, input),
   };
 }

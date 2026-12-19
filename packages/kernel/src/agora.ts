@@ -19,6 +19,7 @@
 //   registration response. It is never returned by list/show/send, never
 //   logged, and never placed in a proposal.
 
+import { countCodePoints } from "@companion/contracts";
 import type Database from "better-sqlite3";
 import { canonicalJsonString, generateId, sha256Hex } from "./canonical.js";
 import {
@@ -268,10 +269,6 @@ const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const THREAD_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const RESULT_CODE_PATTERN = /^[a-z][a-z0-9_]{0,63}$/;
-
-function countCodePoints(value: string): number {
-  return Array.from(value).length;
-}
 
 function requireText(
   value: unknown,

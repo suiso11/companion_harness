@@ -72,8 +72,8 @@ import {
   mapCalendarCode,
   toCalendarObservation,
 } from "./calendar_tools.js";
-import { isUuidV4 } from "./canonical.js";
 import { ReferenceNotFoundError, RepositoryValidationError } from "./errors.js";
+import { requireUuidV4 } from "./kernel_validation.js";
 import type {
   ReferenceManager,
   ResourceObservation,
@@ -319,11 +319,7 @@ export function createM1ToolRegistrations(
   const clock = options.clock ?? { now: () => Date.now() };
   const byId = new Map<string, MarkdownConnectorPort>();
   for (const binding of bindings) {
-    if (!isUuidV4(binding.connectorInstanceId)) {
-      throw new RepositoryValidationError(
-        "connectorInstanceId must be a UUID v4",
-      );
-    }
+    requireUuidV4(binding.connectorInstanceId, "connectorInstanceId");
     requirePort(binding.connector, "connector binding");
     if (byId.has(binding.connectorInstanceId)) {
       throw new RepositoryValidationError("duplicate connector binding");
@@ -346,11 +342,10 @@ export function createM1ToolRegistrations(
   // private per-event targets live in the injected store, never here.
   const calendarBinding = options.calendarBinding;
   if (calendarBinding !== undefined) {
-    if (!isUuidV4(calendarBinding.connectorInstanceId)) {
-      throw new RepositoryValidationError(
-        "calendar connectorInstanceId must be a UUID v4",
-      );
-    }
+    requireUuidV4(
+      calendarBinding.connectorInstanceId,
+      "calendar connectorInstanceId",
+    );
     if (
       typeof calendarBinding.connector !== "object" ||
       calendarBinding.connector === null ||

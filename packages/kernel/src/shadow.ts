@@ -64,6 +64,7 @@
 //   `aborted_foreground` without pretending a model decision was made.
 
 import {
+  countCodePoints,
   type ShadowDecision,
   ShadowFailCodeSchema,
   ShadowHoldReasonSchema,
@@ -79,7 +80,6 @@ import type Database from "better-sqlite3";
 import {
   generateId,
   IDEMPOTENCY_OPERATIONS,
-  isUuidV4,
   requestHash,
   withImmediateTx,
 } from "./canonical.js";
@@ -93,6 +93,10 @@ import {
   readStoredIdempotency,
   writeStoredIdempotency,
 } from "./kernel_idempotency.js";
+import {
+  requireUuidV4 as requireId,
+  requireIdempotencyKey as requireKey,
+} from "./kernel_validation.js";
 
 /** CAS version mismatch on a shadow job mutation (409). */
 export class ShadowVersionConflictError extends KernelStorageError {
@@ -264,13 +268,6 @@ function parseOrValidation<T>(fn: () => T, what: string): T {
   }
 }
 
-function requireKey(key: unknown): string {
-  if (!isUuidV4(key)) {
-    throw new RepositoryValidationError("Idempotency-Key must be a UUID v4");
-  }
-  return (key as string).toLowerCase();
-}
-
 /**
  * True for better-sqlite3 lock-contention failures (`SQLITE_BUSY` /
  * `SQLITE_BUSY_SNAPSHOT`): another connection holds the write lock. The
@@ -283,13 +280,6 @@ function isSqliteBusy(error: unknown): boolean {
     (error as { code?: unknown }).code !== undefined &&
     String((error as { code?: unknown }).code).startsWith("SQLITE_BUSY")
   );
-}
-
-function requireId(id: unknown, what: string): string {
-  if (!isUuidV4(id)) {
-    throw new RepositoryValidationError(`${what} must be a UUID v4`);
-  }
-  return id as string;
 }
 
 function requireSession(db: Database.Database, sessionId: string): void {
@@ -1462,7 +1452,7 @@ export function buildShadowContext(
     .filter(
       (snippet) =>
         snippet.length >= 1 &&
-        Array.from(snippet).length <= SHADOW_MEMORY_SNIPPET_MAX_CP,
+        countCodePoints(snippet) <= SHADOW_MEMORY_SNIPPET_MAX_CP,
     )
     .slice(0, SHADOW_MEMORY_SNIPPET_CAP)
     .map((snippet, index) => ({ label: `sR${index + 1}`, snippet }));

@@ -896,6 +896,49 @@ export function sanitizeStartupErrorStatus(error: unknown): string {
   return "unknown";
 }
 
+/**
+ * Repository intake observer helper: runs `after` synchronously after the
+ * inner call, preserving arguments, receiver, return value and (unless
+ * `bestEffort`) observer-error propagation.
+ */
+function afterRepoCall<
+  K extends
+    | "postMessage"
+    | "postRetry"
+    | "completeRun"
+    | "cancelRun"
+    | "failRun"
+    | "finalizeCancelRequested",
+>(
+  inner: KernelRepository,
+  method: K,
+  after: (
+    out: ReturnType<KernelRepository[K]>,
+    args: Parameters<KernelRepository[K]>,
+  ) => void,
+  bestEffort = false,
+): (
+  ...args: Parameters<KernelRepository[K]>
+) => ReturnType<KernelRepository[K]> {
+  return (...args) => {
+    const call = inner[method] as unknown as (
+      this: KernelRepository,
+      ...callArgs: Parameters<KernelRepository[K]>
+    ) => ReturnType<KernelRepository[K]>;
+    const out = call.call(inner, ...args);
+    if (bestEffort) {
+      try {
+        after(out, args);
+      } catch {
+        // Best effort: the committed operation already returned.
+      }
+    } else {
+      after(out, args);
+    }
+    return out;
+  };
+}
+
 export async function startServer(
   options: StartServerOptions = {},
 ): Promise<StartedServer> {
@@ -1611,28 +1654,20 @@ export async function startServer(
       service: MemoryService,
     ): KernelRepository => ({
       ...inner,
-      postMessage: (...args) => {
-        const out = inner.postMessage(...args);
+      postMessage: afterRepoCall(inner, "postMessage", () => {
         service.notifyForeground();
-        return out;
-      },
-      postRetry: (...args) => {
-        const out = inner.postRetry(...args);
+      }),
+      postRetry: afterRepoCall(inner, "postRetry", () => {
         service.notifyForeground();
-        return out;
-      },
-      completeRun: (...args) => {
-        const out = inner.completeRun(...args);
+      }),
+      completeRun: afterRepoCall(inner, "completeRun", (out, args) => {
         if (out.applied) {
           service.onRunCompleted(args[0]);
         }
-        return out;
-      },
-      cancelRun: (...args) => {
-        const out = inner.cancelRun(...args);
+      }),
+      cancelRun: afterRepoCall(inner, "cancelRun", () => {
         service.notifyForeground();
-        return out;
-      },
+      }),
     });
     // Conversation learning is independent of remind. It wraps the final
     // gated repo so durable completion triggers reflection even when no
@@ -1642,13 +1677,11 @@ export async function startServer(
       service: LearningService,
     ): KernelRepository => ({
       ...inner,
-      completeRun: (...args) => {
-        const out = inner.completeRun(...args);
+      completeRun: afterRepoCall(inner, "completeRun", (out, args) => {
         if (out.applied) {
           service.onRunCompleted(args[0]);
         }
-        return out;
-      },
+      }),
     });
     /**
      * Auto-dispatch intake wrapper: observes the SAME durable completion as
@@ -1660,40 +1693,35 @@ export async function startServer(
       service: AutodispatchService,
     ): KernelRepository => ({
       ...inner,
-      postMessage: (...args) => {
-        const out = inner.postMessage(...args);
-        try {
+      postMessage: afterRepoCall(
+        inner,
+        "postMessage",
+        () => {
           service.notifyForeground();
-        } catch {
-          // Best effort: the message already committed.
-        }
-        return out;
-      },
-      postRetry: (...args) => {
-        const out = inner.postRetry(...args);
-        try {
+        },
+        true,
+      ),
+      postRetry: afterRepoCall(
+        inner,
+        "postRetry",
+        () => {
           service.notifyForeground();
-        } catch {
-          // Best effort: the retry already committed.
-        }
-        return out;
-      },
-      cancelRun: (...args) => {
-        const out = inner.cancelRun(...args);
-        try {
+        },
+        true,
+      ),
+      cancelRun: afterRepoCall(
+        inner,
+        "cancelRun",
+        () => {
           service.notifyForeground();
-        } catch {
-          // Best effort: the cancel already committed.
-        }
-        return out;
-      },
-      completeRun: (...args) => {
-        const out = inner.completeRun(...args);
+        },
+        true,
+      ),
+      completeRun: afterRepoCall(inner, "completeRun", (out, args) => {
         if (out.applied) {
           service.onRunCompleted(args[0]);
         }
-        return out;
-      },
+      }),
     });
     /**
      * Shadow priority wrapper (server-owned): accepted foreground work
@@ -1709,15 +1737,14 @@ export async function startServer(
       service: ReflectService,
     ): KernelRepository => ({
       ...inner,
-      failRun: (...args) => {
-        const out = inner.failRun(...args);
-        try {
+      failRun: afterRepoCall(
+        inner,
+        "failRun",
+        (_out, args) => {
           service.onRunSettled(args[0]);
-        } catch {
-          // Best effort: the failure already committed.
-        }
-        return out;
-      },
+        },
+        true,
+      ),
     });
 
     const wrapRepoWithShadowPriority = (
@@ -1725,60 +1752,54 @@ export async function startServer(
       service: ShadowService,
     ): KernelRepository => ({
       ...inner,
-      postMessage: (...args) => {
-        const out = inner.postMessage(...args);
-        try {
+      postMessage: afterRepoCall(
+        inner,
+        "postMessage",
+        () => {
           service.notifyForeground();
-        } catch {
-          // Best effort: the message already committed.
-        }
-        return out;
-      },
-      postRetry: (...args) => {
-        const out = inner.postRetry(...args);
-        try {
+        },
+        true,
+      ),
+      postRetry: afterRepoCall(
+        inner,
+        "postRetry",
+        () => {
           service.notifyForeground();
-        } catch {
-          // Best effort: the retry already committed.
-        }
-        return out;
-      },
-      cancelRun: (...args) => {
-        const out = inner.cancelRun(...args);
-        try {
+        },
+        true,
+      ),
+      cancelRun: afterRepoCall(
+        inner,
+        "cancelRun",
+        () => {
           service.notifyForeground();
-        } catch {
-          // Best effort: the cancel already committed.
-        }
-        return out;
-      },
-      completeRun: (...args) => {
-        const out = inner.completeRun(...args);
-        try {
+        },
+        true,
+      ),
+      completeRun: afterRepoCall(
+        inner,
+        "completeRun",
+        () => {
           service.onRunSettled();
-        } catch {
-          // Best effort: the completion already committed.
-        }
-        return out;
-      },
-      failRun: (...args) => {
-        const out = inner.failRun(...args);
-        try {
+        },
+        true,
+      ),
+      failRun: afterRepoCall(
+        inner,
+        "failRun",
+        () => {
           service.onRunSettled();
-        } catch {
-          // Best effort: the failure already committed.
-        }
-        return out;
-      },
-      finalizeCancelRequested: (...args) => {
-        const out = inner.finalizeCancelRequested(...args);
-        try {
+        },
+        true,
+      ),
+      finalizeCancelRequested: afterRepoCall(
+        inner,
+        "finalizeCancelRequested",
+        () => {
           service.onRunSettled();
-        } catch {
-          // Best effort: the settlement already committed.
-        }
-        return out;
-      },
+        },
+        true,
+      ),
     });
     // Shared background admission (bootstrap-owned, repo-independent so the
     // gated repository rebuild below can never drop it): at most ONE

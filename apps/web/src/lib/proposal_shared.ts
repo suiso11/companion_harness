@@ -2,31 +2,12 @@
 // for the native Svelte ProposalsPanel. Pure guards + labels only — no HTTP,
 // no document access.
 
+import type { ConversationProposalView } from "@companion/contracts";
 import { isRecord, readCursor, readHasMore, textOf } from "./view_shared.js";
 
 export { isRecord, readCursor, readHasMore, textOf };
 
-export interface ProposalView {
-  readonly id: string;
-  readonly sessionId: string;
-  readonly scope: string;
-  readonly target: "purpose" | "task";
-  readonly draftKind: string;
-  readonly purposeKind: string | null;
-  readonly taskKind: string | null;
-  readonly sourceQuote: string;
-  readonly interpretation: string;
-  readonly sourceKind: "model";
-  readonly sourceTurnId: string;
-  readonly sourceRunId: string;
-  readonly parentPurposeId: string | null;
-  readonly expectedParentVersion: number | null;
-  readonly status: "pending" | "accepted" | "rejected";
-  readonly version: number;
-  readonly acceptedTargetId: string | null;
-  readonly createdAt: number;
-  readonly updatedAt: number;
-}
+export type ProposalView = ConversationProposalView;
 
 export function isProposalView(value: unknown): value is ProposalView {
   if (!isRecord(value)) return false;

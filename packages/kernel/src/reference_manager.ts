@@ -57,12 +57,7 @@ import {
   WebTitleSchema,
 } from "@companion/contracts";
 import type Database from "better-sqlite3";
-import {
-  generateId,
-  isUuidV4,
-  sha256Hex,
-  withImmediateTx,
-} from "./canonical.js";
+import { generateId, sha256Hex, withImmediateTx } from "./canonical.js";
 import {
   InvalidReferenceError,
   KernelStorageError,
@@ -71,6 +66,10 @@ import {
   RepositoryNotFoundError,
   RepositoryValidationError,
 } from "./errors.js";
+import {
+  requireUuidV4 as requireId,
+  truncateCodePoints,
+} from "./kernel_validation.js";
 import { appendEventInTx } from "./run_events.js";
 
 /* ------------------------------------------------------------------ */
@@ -237,13 +236,6 @@ function nowMs(input?: number): number {
     );
   }
   return now;
-}
-
-function requireId(id: unknown, what: string): string {
-  if (!isUuidV4(id)) {
-    throw new RepositoryValidationError(`${what} must be a UUID v4`);
-  }
-  return id;
 }
 
 function normalizeObservation(raw: ResourceObservation): {
@@ -546,8 +538,7 @@ export function deriveSnippet(
 ): string {
   const source =
     normalizedText.length > 0 ? normalizedText : (title ?? canonicalKey);
-  const points = Array.from(source).slice(0, MAX_SNIPPET_CODE_POINTS);
-  const snippet = points.join("");
+  const snippet = truncateCodePoints(source, MAX_SNIPPET_CODE_POINTS);
   if (countCodePoints(snippet) < 1) {
     return canonicalKey;
   }

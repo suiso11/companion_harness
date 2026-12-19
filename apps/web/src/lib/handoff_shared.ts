@@ -2,6 +2,7 @@
 // labels for the native Svelte HandoffPanel. Pure guards + labels only — no
 // HTTP, no document access.
 
+import type { HandoffView } from "@companion/contracts";
 import {
   isRecord,
   readCursor,
@@ -10,45 +11,8 @@ import {
   UUID_RE,
 } from "./view_shared.js";
 
+export type { HandoffView };
 export { isRecord, readCursor, readHasMore, textOf, UUID_RE };
-
-export interface HandoffView {
-  readonly id: string;
-  readonly sessionId: string;
-  readonly taskId: string;
-  readonly taskVersion: number;
-  readonly parentPurposeId: string | null;
-  readonly parentPurposeVersion: number | null;
-  readonly target: string;
-  readonly acceptanceCriteria: string[];
-  readonly opScope: "investigate" | "implement";
-  readonly budgetLabel: string | null;
-  readonly boundaries: string[];
-  readonly status:
-    | "prepared"
-    | "dispatched"
-    | "reported"
-    | "verified"
-    | "failed"
-    | "cancelled";
-  readonly version: number;
-  readonly needsReevaluation: boolean;
-  readonly activeAttempt: number;
-  readonly externalRef: string | null;
-  readonly reportEnvironment: "sandbox" | "production" | null;
-  readonly reportSummary: string | null;
-  readonly verificationResults:
-    | {
-        readonly index: number;
-        readonly pass: boolean;
-        readonly evidence: string;
-      }[]
-    | null;
-  readonly supersedesHandoffId: string | null;
-  readonly supersededBy: string | null;
-  readonly createdAt: number;
-  readonly updatedAt: number;
-}
 
 function isStringArray(value: unknown): value is string[] {
   return (

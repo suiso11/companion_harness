@@ -27,6 +27,7 @@
 import type Database from "better-sqlite3";
 import { isUuidV4 } from "./canonical.js";
 import { RepositoryValidationError } from "./errors.js";
+import { requireUuidV4 } from "./kernel_validation.js";
 
 export interface ResolverReferenceView {
   id: string;
@@ -79,13 +80,6 @@ const SEMANTIC_PRONOUNS = new Set(
   ].map((entry) => entry.toLowerCase()),
 );
 
-function requireSession(sessionId: string): string {
-  if (!isUuidV4(sessionId)) {
-    throw new RepositoryValidationError("sessionId must be a UUID v4");
-  }
-  return sessionId;
-}
-
 function listSessionRefs(
   db: Database.Database,
   sessionId: string,
@@ -123,7 +117,7 @@ export function createReferenceResolver(db: Database.Database) {
     query: string,
     options: ResolveStringOptions = {},
   ): ResolverOutcome {
-    const session = requireSession(sessionId);
+    const session = requireUuidV4(sessionId, "sessionId");
     if (typeof query !== "string") {
       throw new RepositoryValidationError("query must be a string");
     }
@@ -270,7 +264,7 @@ export function createReferenceResolver(db: Database.Database) {
   }
 
   function listForSession(sessionId: string): ResolverReferenceView[] {
-    return listSessionRefs(db, requireSession(sessionId));
+    return listSessionRefs(db, requireUuidV4(sessionId, "sessionId"));
   }
 
   return { resolveByString, listForSession };

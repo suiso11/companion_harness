@@ -31,6 +31,8 @@ import {
   BUNDLED_VOICE_PROFILE_IDS,
   type BundledVoiceProfileId,
   DEFAULT_POLICY_CAPS,
+  DEFAULT_VOICE_TIMEOUT_MS,
+  MAX_VOICE_TIMEOUT_MS,
   type PolicyCaps,
 } from "@companion/kernel";
 import {
@@ -408,9 +410,8 @@ export interface VoiceConfig {
   readonly timeoutMs: number;
 }
 
-export const DEFAULT_VOICE_TIMEOUT_MS = 30_000;
+export { DEFAULT_VOICE_TIMEOUT_MS, MAX_VOICE_TIMEOUT_MS };
 export const MIN_VOICE_TIMEOUT_MS = 1_000;
-export const MAX_VOICE_TIMEOUT_MS = 120_000;
 
 export function parseVoiceConfig(raw: string | undefined): VoiceConfig | null {
   if (raw === undefined) {
@@ -940,6 +941,19 @@ function requireConfigObject(
   return parsed as Record<string, unknown>;
 }
 
+function isBoundedInteger(
+  value: unknown,
+  min: number,
+  max: number,
+): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isInteger(value) &&
+    value >= min &&
+    value <= max
+  );
+}
+
 function boundedInteger(
   value: unknown,
   fallback: number,
@@ -948,12 +962,7 @@ function boundedInteger(
   what: string,
 ): number {
   if (value === undefined) return fallback;
-  if (
-    typeof value !== "number" ||
-    !Number.isInteger(value) ||
-    value < min ||
-    value > max
-  ) {
+  if (!isBoundedInteger(value, min, max)) {
     throw configError(`${what} is out of bounds`);
   }
   return value;
@@ -1957,12 +1966,7 @@ function requireRunnerInt(
   max: number,
   what: string,
 ): number {
-  if (
-    typeof value !== "number" ||
-    !Number.isInteger(value) ||
-    value < min ||
-    value > max
-  ) {
+  if (!isBoundedInteger(value, min, max)) {
     throw configError(what);
   }
   return value;

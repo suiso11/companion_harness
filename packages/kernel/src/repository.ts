@@ -48,6 +48,7 @@ import {
   ConversationProposalViewSchema,
   type CreateSessionResponse,
   CreateSessionResponseSchema,
+  countCodePoints,
   DeadlineScheduleViewSchema,
   EventsQuerySchema,
   type FrozenContext,
@@ -310,6 +311,11 @@ import {
   readStoredIdempotency,
   writeStoredIdempotency,
 } from "./kernel_idempotency.js";
+import {
+  requireUuidV4 as requireId,
+  requireIdempotencyKey as requireKey,
+  truncateCodePoints,
+} from "./kernel_validation.js";
 import { appendEventInTx } from "./run_events.js";
 
 export { appendEventInTx, type RunEventAppender } from "./run_events.js";
@@ -959,22 +965,6 @@ function parseStoredModelUsage(usageJson: string): {
     throw new RepositoryValidationError("stored model usage is invalid");
   }
   return { inputTokens, outputTokens };
-}
-
-function requireKey(key: unknown): string {
-  if (!isUuidV4(key)) {
-    throw new RepositoryValidationError("Idempotency-Key must be a UUID v4");
-  }
-  // Canonical form: lowercase. isUuidV4 accepts mixed case, so without this
-  // the same logical key in different cases would store/lookup distinct rows.
-  return key.toLowerCase();
-}
-
-function requireId(id: unknown, what: string): string {
-  if (!isUuidV4(id)) {
-    throw new RepositoryValidationError(`${what} must be a UUID v4`);
-  }
-  return id;
 }
 
 /**
@@ -3281,7 +3271,7 @@ export function createKernelRepository(
       if (typeof value !== "string") return null;
       const text = value.replace(/\s+/g, " ").trim();
       if (text.length === 0) return null;
-      return Array.from(text).slice(0, max).join("");
+      return truncateCodePoints(text, max);
     };
     const sessions = rows.map((row) => {
       const title = previewText(row.title, 40) ?? "新しい会話";
@@ -4961,7 +4951,7 @@ export function createKernelRepository(
     if (
       typeof exposure.snippet !== "string" ||
       exposure.snippet.length < 1 ||
-      Array.from(exposure.snippet).length > 512
+      countCodePoints(exposure.snippet) > 512
     ) {
       throw new RepositoryValidationError("snippet must be 1..512 code points");
     }
@@ -5182,7 +5172,7 @@ export function createKernelRepository(
     if (
       typeof input.query !== "string" ||
       input.query.length < 1 ||
-      Array.from(input.query).length > 500
+      countCodePoints(input.query) > 500
     ) {
       throw new RepositoryValidationError("query must be 1..500 code points");
     }
@@ -5205,7 +5195,7 @@ export function createKernelRepository(
         if (
           typeof item.snippet !== "string" ||
           item.snippet.length < 1 ||
-          Array.from(item.snippet).length > 512
+          countCodePoints(item.snippet) > 512
         ) {
           throw new RepositoryValidationError(
             "snippet must be 1..512 code points",
@@ -5452,7 +5442,7 @@ export function createKernelRepository(
         if (
           typeof item.snippet !== "string" ||
           item.snippet.length < 1 ||
-          Array.from(item.snippet).length > 512
+          countCodePoints(item.snippet) > 512
         ) {
           throw new RepositoryValidationError(
             "graph node label must be 1..512 code points",

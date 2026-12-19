@@ -34,6 +34,7 @@ import {
   type AnswerInvalidReason,
   buildRunResultV2,
   CITATION_ID_REGEX,
+  countCodePoints,
   type FrozenContext,
   type M2ModelErrorCode,
   MAX_CITATIONS_PER_PART,
@@ -1361,7 +1362,7 @@ async function recallMemoryForRun(args: {
       candidate.recallId.length > 256 ||
       typeof candidate.snippet !== "string" ||
       candidate.snippet.length === 0 ||
-      Array.from(candidate.snippet).length > 512 ||
+      countCodePoints(candidate.snippet) > 512 ||
       seenRecords.has(candidate.recordId)
     ) {
       continue;

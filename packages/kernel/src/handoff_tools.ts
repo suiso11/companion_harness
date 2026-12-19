@@ -30,6 +30,7 @@ import {
 } from "@companion/contracts";
 import { z } from "zod";
 import { ToolError, type ToolRegistration } from "./broker.js";
+import { snippetOf } from "./kernel_validation.js";
 import type { KernelRepository } from "./repository.js";
 
 export interface HandoffToolsOptions {
@@ -47,18 +48,6 @@ function requireOwnedRun(
   } catch {
     throw new ToolError("execution_failed");
   }
-}
-
-/** Truncate to maxCp code points with an explicit truncation flag. */
-function snippetOf(
-  text: string,
-  maxCp: number,
-): { snippet: string; truncated: boolean } {
-  const points = Array.from(text);
-  if (points.length <= maxCp) {
-    return { snippet: text, truncated: false };
-  }
-  return { snippet: points.slice(0, maxCp).join(""), truncated: true };
 }
 
 /** Bounded list-input bound (existing search-limit family). */

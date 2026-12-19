@@ -20,6 +20,7 @@
 // - No approval/action dispatch: source buttons are not rendered here
 //   (the shadow detail seam is not part of this page).
 
+import type { NotificationView } from "@companion/contracts";
 import ChatPage from "./ChatPage.svelte";
 import { fetchJson, postJson } from "./lib/api.js";
 
@@ -31,24 +32,6 @@ import { formatInstant, isRecord, textOf } from "./lib/view_shared.js";
 
 const RECONNECT_BASE_MS = 1000;
 const RECONNECT_MAX_MS = 10_000;
-
-interface NotificationView {
-  readonly id: string;
-  readonly sessionId: string;
-  readonly seq: number;
-  readonly scope: string;
-  readonly kind: string;
-  readonly priority: string;
-  readonly briefText: string;
-  readonly sourceKind: string;
-  readonly sourceId: string;
-  readonly sourceVersion: number | null;
-  readonly sourceEpoch: number | null;
-  readonly citedDeadlines: readonly string[];
-  readonly outdated: boolean;
-  readonly contextExpiryAt: number | null;
-  readonly createdAt: number;
-}
 
 const KIND_TEXT: Record<string, string> = {
   progress: "進捗",

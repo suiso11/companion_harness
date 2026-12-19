@@ -35,6 +35,7 @@ import {
   RepositoryNotFoundError,
   RepositoryValidationError,
 } from "./errors.js";
+import { truncateCodePoints } from "./kernel_validation.js";
 import type {
   ReferenceManager,
   ResourceObservation,
@@ -338,7 +339,7 @@ export function deriveCalendarRelatedQuery(
   if (trimmed.length === 0) {
     return null;
   }
-  return Array.from(trimmed).slice(0, MAX_SEARCH_QUERY_CODE_POINTS).join("");
+  return truncateCodePoints(trimmed, MAX_SEARCH_QUERY_CODE_POINTS);
 }
 
 /* ------------------------------------------------------------------ */

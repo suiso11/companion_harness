@@ -15,14 +15,14 @@ const feature = routeForPath(pathname);
 // avatar only, no navigation shell.
 const pet = pathname === "/pet" || pathname === "/pet/";
 
-type PageComponent = Component;
+type PageComponent = Component<Record<string, never>>;
+type DiaryPageComponent = Component<{ day?: string | undefined }>;
 
 // Literal import() calls let Vite code-split each route into its own chunk.
 const PAGE_LOADERS: Record<string, () => Promise<{ default: PageComponent }>> =
   {
     "/pet": () => import("./PetPage.svelte"),
     "/memory": () => import("./MemoryPage.svelte"),
-    "/diary": () => import("./DiaryPage.svelte"),
     "/tasks": () => import("./AutonomyPage.svelte"),
     "/notifications": () => import("./NotificationsPage.svelte"),
     "/learning": () => import("./LearningPage.svelte"),
@@ -37,22 +37,27 @@ const PAGE_LOADERS: Record<string, () => Promise<{ default: PageComponent }>> =
     "/settings": () => import("./SettingsPage.svelte"),
   };
 
+const loadDiaryPage = (): Promise<{ default: DiaryPageComponent }> =>
+  import("./DiaryPage.svelte");
+
 const loadPage = pet
   ? PAGE_LOADERS["/pet"]
-  : feature === null
+  : feature === null || feature.path === "/diary"
     ? undefined
     : PAGE_LOADERS[feature.path];
 </script>
 
 {#if feature === null && !pet}
   <ChatPage />
+{:else if feature !== null && feature.path === "/diary"}
+  {#await loadDiaryPage() then { default: Page }}
+    <Page day={feature.day} />
+  {:catch}
+    <p>ページを読み込めませんでした</p>
+  {/await}
 {:else if loadPage !== undefined}
   {#await loadPage() then { default: Page }}
-    {#if feature !== null && feature.path === "/diary"}
-      <Page day={feature.day} />
-    {:else}
-      <Page />
-    {/if}
+    <Page />
   {:catch}
     <p>ページを読み込めませんでした</p>
   {/await}

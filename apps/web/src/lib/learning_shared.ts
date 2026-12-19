@@ -2,6 +2,11 @@
 // Svelte LearningPanel. Pure guards + labels only — no HTTP, no document
 // access.
 
+import type {
+  LearningEvidenceCounts,
+  LearningEvidenceView,
+  LearningHypothesisView,
+} from "@companion/contracts";
 import {
   isRecord,
   readCursor,
@@ -12,44 +17,7 @@ import {
 
 export { isRecord, readCursor, readHasMore, textOf, UUID_RE };
 
-interface EvidenceCounts {
-  readonly supports: number;
-  readonly refutes: number;
-  readonly neutral: number;
-}
-
-export interface HypothesisView {
-  readonly id: string;
-  readonly sessionId: string;
-  readonly scope: string;
-  readonly kind: string;
-  readonly statement: string;
-  readonly status: "open" | "supported" | "refuted" | "retired";
-  readonly version: number;
-  readonly origin: "human" | "model";
-  readonly staged: boolean;
-  readonly needsReevaluation: boolean;
-  readonly evidenceCounts: EvidenceCounts;
-  readonly createdAt: number;
-  readonly updatedAt: number;
-}
-
-export interface EvidenceView {
-  readonly id: string;
-  readonly hypothesisId: string;
-  readonly sessionId: string;
-  readonly polarity: "supports" | "refutes" | "neutral";
-  readonly sourceKind:
-    | "shadow_job"
-    | "conversation_proposal"
-    | "action_receipt"
-    | "task_event";
-  readonly sourceId: string;
-  readonly note: string | null;
-  readonly createdAt: number;
-}
-
-function isCounts(value: unknown): value is EvidenceCounts {
+function isCounts(value: unknown): value is LearningEvidenceCounts {
   if (!isRecord(value)) return false;
   return (
     Number.isInteger(value.supports) &&
@@ -60,6 +28,8 @@ function isCounts(value: unknown): value is EvidenceCounts {
     (value.neutral as number) >= 0
   );
 }
+
+export type HypothesisView = LearningHypothesisView;
 
 export function isHypothesisView(value: unknown): value is HypothesisView {
   if (!isRecord(value)) return false;
@@ -82,6 +52,8 @@ export function isHypothesisView(value: unknown): value is HypothesisView {
     typeof value.updatedAt === "number"
   );
 }
+
+export type EvidenceView = LearningEvidenceView;
 
 function isEvidenceView(value: unknown): value is EvidenceView {
   if (!isRecord(value)) return false;

@@ -87,6 +87,9 @@ importers:
 
   apps/web:
     dependencies:
+      '@companion/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
       '@pixiv/three-vrm':
         specifier: 3.5.5
         version: 3.5.5(three@0.187.0)

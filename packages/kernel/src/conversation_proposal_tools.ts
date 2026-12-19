@@ -44,14 +44,11 @@ import {
 import { z } from "zod";
 import { AGENT_TOOL_ORIGIN } from "./agent.js";
 import { ToolError, type ToolRegistration } from "./broker.js";
+import { codePointsMax } from "./kernel_validation.js";
 import type { KernelRepository } from "./repository.js";
 
 export interface ConversationProposalToolsOptions {
   readonly repo: KernelRepository;
-}
-
-function codePointsMax(maxCp: number): (value: string) => boolean {
-  return (value: string): boolean => Array.from(value).length <= maxCp;
 }
 
 const ScopeSchema = z.string().min(1).max(128);

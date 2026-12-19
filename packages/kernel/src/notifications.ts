@@ -108,6 +108,7 @@
 
 import { createHash } from "node:crypto";
 import {
+  countCodePoints,
   type NotificationKind,
   type NotificationView,
   NotificationViewSchema,
@@ -118,7 +119,7 @@ import {
 } from "@companion/contracts";
 import type Database from "better-sqlite3";
 import { isStrictAutonomyDeadline } from "./autonomy.js";
-import { generateId, isUuidV4, withImmediateTx } from "./canonical.js";
+import { generateId, withImmediateTx } from "./canonical.js";
 import {
   KernelStorageError,
   NotificationKeyConflictError,
@@ -126,6 +127,11 @@ import {
   RepositoryNotFoundError,
   RepositoryValidationError,
 } from "./errors.js";
+import {
+  requireUuidV4 as requireId,
+  requireIdempotencyKey as requireKey,
+  truncateCodePoints as truncateCp,
+} from "./kernel_validation.js";
 
 /* ------------------------------------------------------------------ */
 /* Local strict helpers (same conventions as the M0 repository).        */
@@ -155,20 +161,6 @@ function parseOrValidation<T>(fn: () => T, what: string): T {
   }
 }
 
-function requireKey(key: unknown): string {
-  if (!isUuidV4(key)) {
-    throw new RepositoryValidationError("Idempotency-Key must be a UUID v4");
-  }
-  return (key as string).toLowerCase();
-}
-
-function requireId(id: unknown, what: string): string {
-  if (!isUuidV4(id)) {
-    throw new RepositoryValidationError(`${what} must be a UUID v4`);
-  }
-  return id as string;
-}
-
 function requireSession(db: Database.Database, sessionId: string): void {
   const id = requireId(sessionId, "sessionId");
   const row = db.prepare("SELECT id FROM sessions WHERE id = ?").get(id) as
@@ -177,11 +169,6 @@ function requireSession(db: Database.Database, sessionId: string): void {
   if (row === undefined) {
     throw new RepositoryNotFoundError(`session ${id} not found`);
   }
-}
-
-function truncateCp(text: string, maxCp: number): string {
-  const cps = Array.from(text);
-  return cps.length <= maxCp ? text : cps.slice(0, maxCp).join("");
 }
 
 /* ------------------------------------------------------------------ */
@@ -1808,8 +1795,8 @@ export interface SystemNotice {
 }
 
 function validateNoticePart(value: string, max: number, what: string): string {
-  const cps = Array.from(value);
-  if (cps.length < 1 || cps.length > max) {
+  const size = countCodePoints(value);
+  if (size < 1 || size > max) {
     throw new RepositoryValidationError(
       `${what} must be 1..${max} code points`,
     );

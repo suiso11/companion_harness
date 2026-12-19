@@ -30,6 +30,7 @@
 //   evidence / accept / reject registration exists here (human HTTP only).
 
 import {
+  countCodePoints,
   DEFAULT_SEARCH_LIMIT,
   type LearningHypothesisKind,
   LearningHypothesisKindSchema,
@@ -42,6 +43,7 @@ import {
 import { z } from "zod";
 import { AGENT_TOOL_ORIGIN } from "./agent.js";
 import { ToolError, type ToolRegistration } from "./broker.js";
+import { snippetOf } from "./kernel_validation.js";
 import type { KernelRepository } from "./repository.js";
 
 export interface LearningToolsOptions {
@@ -59,18 +61,6 @@ function requireOwnedRun(
   } catch {
     throw new ToolError("execution_failed");
   }
-}
-
-/** Truncate to maxCp code points with an explicit truncation flag. */
-function snippetOf(
-  text: string,
-  maxCp: number,
-): { snippet: string; truncated: boolean } {
-  const points = Array.from(text);
-  if (points.length <= maxCp) {
-    return { snippet: text, truncated: false };
-  }
-  return { snippet: points.slice(0, maxCp).join(""), truncated: true };
 }
 
 /** Bounded list-input bound (existing search-limit family). */
@@ -140,7 +130,7 @@ export const LearningProposeToolInputSchema = z.strictObject({
   statement: z
     .string()
     .min(1)
-    .refine((value) => Array.from(value).length <= 2000, {
+    .refine((value) => countCodePoints(value) <= 2000, {
       message: "statement over 2000 code points",
     }),
 });
