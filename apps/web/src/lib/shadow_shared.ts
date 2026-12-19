@@ -2,25 +2,38 @@
 // labels for the native Svelte ShadowPanel. Pure guards + labels only — no
 // HTTP, no document access.
 
-import type { ShadowJobView, ShadowModelOutput } from "@companion/contracts";
+import type { ShadowJobView } from "@companion/contracts";
 import { isRecord, textOf as sharedTextOf } from "./view_shared.js";
 
 export { isRecord };
 
 /** Minimal structural views of the ACTUAL shadow HTTP DTOs. */
-export type ShadowJobItem = Pick<
-  ShadowJobView,
-  | "id"
-  | "scope"
-  | "kind"
-  | "status"
-  | "policyCode"
-  | "holdReason"
-  | "failCode"
-  | "version"
->;
+export type ShadowJobItem = Pick<ShadowJobView, "id" | "scope" | "version"> & {
+  kind: string;
+  status: string;
+  policyCode: string | null;
+  holdReason: string | null;
+  failCode: string | null;
+};
 
-type ShadowModelDecision = ShadowModelOutput;
+type ShadowModelDecision = {
+  decision: string;
+  evidenceIds: readonly string[];
+  reason: string;
+  proposedAction: {
+    kind: string;
+    summary: string;
+    taskDraft?: {
+      title: string;
+      body?: string;
+      deadline?: string;
+    };
+  } | null;
+  completion: string;
+  stopConditions: readonly string[];
+  uncertainty: string;
+  counterargument: string;
+};
 
 export const TERMINAL_JOB = new Set([
   "completed",

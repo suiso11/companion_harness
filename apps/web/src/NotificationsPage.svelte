@@ -20,7 +20,7 @@
 // - No approval/action dispatch: source buttons are not rendered here
 //   (the shadow detail seam is not part of this page).
 
-import type { NotificationView } from "@companion/contracts";
+import type { NotificationView as ContractNotificationView } from "@companion/contracts";
 import ChatPage from "./ChatPage.svelte";
 import { fetchJson, postJson } from "./lib/api.js";
 
@@ -29,6 +29,15 @@ import { fetchJson, postJson } from "./lib/api.js";
 // the shared shell's feature slot (same pattern as MemoryPage).
 import { getSessionId } from "./lib/session.svelte.js";
 import { formatInstant, isRecord, textOf } from "./lib/view_shared.js";
+
+type NotificationView = Omit<
+  ContractNotificationView,
+  "kind" | "priority" | "sourceKind"
+> & {
+  kind: string;
+  priority: string;
+  sourceKind: string;
+};
 
 const RECONNECT_BASE_MS = 1000;
 const RECONNECT_MAX_MS = 10_000;

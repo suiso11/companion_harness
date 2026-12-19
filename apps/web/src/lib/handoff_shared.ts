@@ -2,7 +2,7 @@
 // labels for the native Svelte HandoffPanel. Pure guards + labels only — no
 // HTTP, no document access.
 
-import type { HandoffView } from "@companion/contracts";
+import type { HandoffView as ContractHandoffView } from "@companion/contracts";
 import {
   isRecord,
   readCursor,
@@ -11,7 +11,9 @@ import {
   UUID_RE,
 } from "./view_shared.js";
 
-export type { HandoffView };
+export type HandoffView = Omit<ContractHandoffView, "boundaries"> & {
+  boundaries: string[];
+};
 export { isRecord, readCursor, readHasMore, textOf, UUID_RE };
 
 function isStringArray(value: unknown): value is string[] {

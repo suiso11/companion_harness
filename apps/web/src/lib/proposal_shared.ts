@@ -7,7 +7,14 @@ import { isRecord, readCursor, readHasMore, textOf } from "./view_shared.js";
 
 export { isRecord, readCursor, readHasMore, textOf };
 
-export type ProposalView = ConversationProposalView;
+export type ProposalView = Omit<
+  ConversationProposalView,
+  "draftKind" | "purposeKind" | "taskKind"
+> & {
+  draftKind: string;
+  purposeKind: string | null;
+  taskKind: string | null;
+};
 
 export function isProposalView(value: unknown): value is ProposalView {
   if (!isRecord(value)) return false;
