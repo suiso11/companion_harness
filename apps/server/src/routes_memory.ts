@@ -22,10 +22,10 @@ import {
   mapDomainError,
   parseJsonBodyFor,
   parseQuery,
-  requireIdempotencyKey,
-  requireUuid,
+  preflightKeyedJson,
+  preflightRoute,
+  requireStrictQuery,
   shuttingDown,
-  strictQuery,
   validationError,
 } from "./http_helpers.js";
 import type { AppRouteContext } from "./routes_context.js";
@@ -204,12 +204,10 @@ export function registerMemoryRoutes(app: Hono, ctx: AppRouteContext): void {
         404,
       );
     }
-    const query = strictQuery(c, ["limit", "month"]);
-    if (!query.ok) {
-      return validationError(c);
-    }
-    const rawLimit = query.values.limit;
-    const rawMonth = query.values.month;
+    const pre = preflightRoute(c, { strictQuery: ["limit", "month"] });
+    if (!pre.ok) return pre.response;
+    const rawLimit = pre.query.limit;
+    const rawMonth = pre.query.month;
     if (rawMonth !== undefined) {
       if (rawLimit !== undefined || !/^\d{4}-(0[1-9]|1[0-2])$/.test(rawMonth)) {
         return validationError(c);
@@ -237,9 +235,8 @@ export function registerMemoryRoutes(app: Hono, ctx: AppRouteContext): void {
         404,
       );
     }
-    if (!strictQuery(c, []).ok) {
-      return validationError(c);
-    }
+    const pre = preflightRoute(c, { strictQuery: [] });
+    if (!pre.ok) return pre.response;
     const day = c.req.param("day");
     if (!isDiaryDay(day)) {
       return validationError(c);
@@ -252,11 +249,9 @@ export function registerMemoryRoutes(app: Hono, ctx: AppRouteContext): void {
   // runs. Counts are fixed numeric summaries only; no memory bodies/text are
   // stored or returned. Newest-first keyset pages are bounded to 100.
   app.get("/api/memory/activity", (c) => {
-    const query = strictQuery(c, ["limit", "cursor"]);
-    if (!query.ok) {
-      return validationError(c);
-    }
-    const rawLimit = query.values.limit;
+    const pre = preflightRoute(c, { strictQuery: ["limit", "cursor"] });
+    if (!pre.ok) return pre.response;
+    const rawLimit = pre.query.limit;
     const limit = rawLimit === undefined ? 50 : Number(rawLimit);
     if (
       !Number.isInteger(limit) ||
@@ -270,8 +265,8 @@ export function registerMemoryRoutes(app: Hono, ctx: AppRouteContext): void {
       return c.json(
         repo.listMemoryMaintenanceRuns({
           limit,
-          ...(query.values.cursor !== undefined
-            ? { cursor: query.values.cursor }
+          ...(pre.query.cursor !== undefined
+            ? { cursor: pre.query.cursor }
             : {}),
         }),
         200,
@@ -282,9 +277,8 @@ export function registerMemoryRoutes(app: Hono, ctx: AppRouteContext): void {
   });
 
   app.get("/api/memory/activity/summary", (c) => {
-    if (!strictQuery(c, []).ok) {
-      return validationError(c);
-    }
+    const pre = preflightRoute(c, { strictQuery: [] });
+    if (!pre.ok) return pre.response;
     try {
       return c.json(repo.memoryMaintenanceSummary(now()), 200);
     } catch (error) {
@@ -300,9 +294,8 @@ export function registerMemoryRoutes(app: Hono, ctx: AppRouteContext): void {
     if (memory === null) {
       return memoryUnavailable(c);
     }
-    if (!strictQuery(c, []).ok) {
-      return validationError(c);
-    }
+    const pre = preflightRoute(c, { strictQuery: [] });
+    if (!pre.ok) return pre.response;
     try {
       const out = await memory.getMemoryStats();
       const body = MemoryStatsResponseSchema.parse({
@@ -333,11 +326,9 @@ export function registerMemoryRoutes(app: Hono, ctx: AppRouteContext): void {
   // service/operator CLI use. No approve/reject route is added: the model
   // and browser can only inspect pending/approved/rejected lessons.
   app.get("/api/learning/proposals", (c) => {
-    const query = strictQuery(c, ["limit", "status"]);
-    if (!query.ok) {
-      return validationError(c);
-    }
-    const rawLimit = query.values.limit;
+    const pre = preflightRoute(c, { strictQuery: ["limit", "status"] });
+    if (!pre.ok) return pre.response;
+    const rawLimit = pre.query.limit;
     const limit = rawLimit === undefined ? 50 : Number(rawLimit);
     if (
       !Number.isInteger(limit) ||
@@ -347,7 +338,7 @@ export function registerMemoryRoutes(app: Hono, ctx: AppRouteContext): void {
     ) {
       return validationError(c);
     }
-    const status = query.values.status;
+    const status = pre.query.status;
     if (
       status !== undefined &&
       status !== "pending" &&
@@ -387,10 +378,8 @@ export function registerMemoryRoutes(app: Hono, ctx: AppRouteContext): void {
     if (memory === null) {
       return memoryUnavailable(c);
     }
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
+    const pre = preflightRoute(c, { uuids: [["session", "sessionId"]] });
+    if (!pre.ok) return pre.response;
     const parsed = parseQuery(
       c,
       ["includeRetired", "runId"],
@@ -402,17 +391,17 @@ export function registerMemoryRoutes(app: Hono, ctx: AppRouteContext): void {
     const owned =
       parsed.data.runId === undefined
         ? { ok: true as const }
-        : requireOwnedRun(c, session.id, parsed.data.runId);
+        : requireOwnedRun(c, pre.ids.session, parsed.data.runId);
     if (!owned.ok) {
       return owned.response;
     }
     try {
-      repo.getSession(session.id);
+      repo.getSession(pre.ids.session);
     } catch (error) {
       return mapDomainError(c, error);
     }
     try {
-      const out = await memory.getMemoryGraphGlobal(session.id, {
+      const out = await memory.getMemoryGraphGlobal(pre.ids.session, {
         includeRetired: parsed.data.includeRetired === "true",
         runId: parsed.data.runId ?? null,
       });
@@ -438,10 +427,8 @@ export function registerMemoryRoutes(app: Hono, ctx: AppRouteContext): void {
     if (memory === null) {
       return memoryUnavailable(c);
     }
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
+    const pre = preflightRoute(c, { uuids: [["session", "sessionId"]] });
+    if (!pre.ok) return pre.response;
     const parsed = parseQuery(
       c,
       ["searchId", "handle", "depth", "runId"],
@@ -453,17 +440,17 @@ export function registerMemoryRoutes(app: Hono, ctx: AppRouteContext): void {
     const owned =
       parsed.data.runId === undefined
         ? { ok: true as const }
-        : requireOwnedRun(c, session.id, parsed.data.runId);
+        : requireOwnedRun(c, pre.ids.session, parsed.data.runId);
     if (!owned.ok) {
       return owned.response;
     }
     try {
-      repo.getSession(session.id);
+      repo.getSession(pre.ids.session);
     } catch (error) {
       return mapDomainError(c, error);
     }
     try {
-      const out = await memory.getMemoryGraphLocal(session.id, {
+      const out = await memory.getMemoryGraphLocal(pre.ids.session, {
         searchId: parsed.data.searchId,
         handle: parsed.data.handle,
         ...(parsed.data.depth !== undefined
@@ -493,10 +480,8 @@ export function registerMemoryRoutes(app: Hono, ctx: AppRouteContext): void {
     if (memory === null) {
       return memoryUnavailable(c);
     }
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
+    const pre = preflightRoute(c, { uuids: [["session", "sessionId"]] });
+    if (!pre.ok) return pre.response;
     const parsed = parseQuery(
       c,
       ["limit", "cursor"],
@@ -510,7 +495,7 @@ export function registerMemoryRoutes(app: Hono, ctx: AppRouteContext): void {
       return validationError(c);
     }
     try {
-      repo.getSession(session.id);
+      repo.getSession(pre.ids.session);
     } catch (error) {
       return mapDomainError(c, error);
     }
@@ -537,10 +522,8 @@ export function registerMemoryRoutes(app: Hono, ctx: AppRouteContext): void {
     if (memory === null) {
       return memoryUnavailable(c);
     }
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
+    const pre = preflightRoute(c, { uuids: [["session", "sessionId"]] });
+    if (!pre.ok) return pre.response;
     const parsed = parseQuery(
       c,
       ["episodeKey", "limit", "cursor"],
@@ -554,7 +537,7 @@ export function registerMemoryRoutes(app: Hono, ctx: AppRouteContext): void {
       return validationError(c);
     }
     try {
-      repo.getSession(session.id);
+      repo.getSession(pre.ids.session);
     } catch (error) {
       return mapDomainError(c, error);
     }
@@ -584,29 +567,27 @@ export function registerMemoryRoutes(app: Hono, ctx: AppRouteContext): void {
     if (memory === null) {
       return memoryUnavailable(c);
     }
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
+    const pre = preflightRoute(c, { uuids: [["session", "sessionId"]] });
+    if (!pre.ok) return pre.response;
     const parsed = await parseJsonBodyFor(c, MemorySearchRequestSchema);
     if (!parsed.ok) {
       return parsed.response;
     }
     const runId = parsed.data.runId ?? null;
     if (runId !== null) {
-      const owned = requireOwnedRun(c, session.id, runId);
+      const owned = requireOwnedRun(c, pre.ids.session, runId);
       if (!owned.ok) {
         return owned.response;
       }
     }
     try {
-      repo.getSession(session.id);
+      repo.getSession(pre.ids.session);
     } catch (error) {
       return mapDomainError(c, error);
     }
     try {
       const out = await memory.searchMemories({
-        sessionId: session.id,
+        sessionId: pre.ids.session,
         runId,
         query: parsed.data.query,
         limit: parsed.data.limit,
@@ -650,26 +631,23 @@ export function registerMemoryRoutes(app: Hono, ctx: AppRouteContext): void {
       if (memory === null) {
         return memoryUnavailable(c);
       }
-      const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-      if ("response" in session) {
-        return session.response;
-      }
+      const pre = preflightRoute(c, { uuids: [["session", "sessionId"]] });
+      if (!pre.ok) return pre.response;
       const searchId = c.req.param("searchId");
       const handle = c.req.param("handle");
       if (!validSearchId(searchId) || !validHandle(handle)) {
         return validationError(c);
       }
-      if (!strictQuery(c, []).ok) {
-        return validationError(c);
-      }
+      const query = requireStrictQuery(c, []);
+      if (!query.ok) return query.response;
       try {
-        repo.getSession(session.id);
+        repo.getSession(pre.ids.session);
       } catch (error) {
         return mapDomainError(c, error);
       }
       try {
         const out = await memory.getMemoryDetail({
-          sessionId: session.id,
+          sessionId: pre.ids.session,
           searchId,
           handle,
         });
@@ -717,29 +695,26 @@ export function registerMemoryRoutes(app: Hono, ctx: AppRouteContext): void {
       if (memory === null) {
         return memoryUnavailable(c);
       }
-      const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-      if ("response" in session) {
-        return session.response;
-      }
+      const pre = preflightRoute(c, { uuids: [["session", "sessionId"]] });
+      if (!pre.ok) return pre.response;
       const runId = c.req.param("runId");
       const citation = c.req.param("citation");
       if (!validHandle(citation)) {
         return validationError(c);
       }
-      if (!strictQuery(c, []).ok) {
-        return validationError(c);
-      }
-      const owned = requireOwnedRun(c, session.id, runId);
+      const query = requireStrictQuery(c, []);
+      if (!query.ok) return query.response;
+      const owned = requireOwnedRun(c, pre.ids.session, runId);
       if (!owned.ok) {
         return owned.response;
       }
       try {
-        repo.getSession(session.id);
+        repo.getSession(pre.ids.session);
       } catch (error) {
         return mapDomainError(c, error);
       }
       const out = memory.getMemoryRecallExposure({
-        sessionId: session.id,
+        sessionId: pre.ids.session,
         runId,
         citation,
       });
@@ -765,36 +740,29 @@ export function registerMemoryRoutes(app: Hono, ctx: AppRouteContext): void {
     if (memory === null) {
       return memoryUnavailable(c);
     }
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    const keyed = requireIdempotencyKey(c);
-    if ("response" in keyed) {
-      return keyed.response;
-    }
-    const parsed = await parseJsonBodyFor(c, MemoryMutationRequestSchema);
-    if (!parsed.ok) {
-      return parsed.response;
-    }
+    const pre = await preflightKeyedJson(c, {
+      uuids: [["session", "sessionId"]],
+      schema: MemoryMutationRequestSchema,
+    });
+    if (!pre.ok) return pre.response;
     if (
-      parsed.data.kind === "record.correct" &&
-      parsed.data.correctionBody === undefined
+      pre.data.kind === "record.correct" &&
+      pre.data.correctionBody === undefined
     ) {
       return validationError(c);
     }
     if (
-      parsed.data.kind !== "record.correct" &&
-      parsed.data.correctionBody !== undefined
+      pre.data.kind !== "record.correct" &&
+      pre.data.correctionBody !== undefined
     ) {
       return validationError(c);
     }
-    const owned = requireOwnedRun(c, session.id, parsed.data.runId);
+    const owned = requireOwnedRun(c, pre.ids.session, pre.data.runId);
     if (!owned.ok) {
       return owned.response;
     }
     try {
-      repo.getSession(session.id);
+      repo.getSession(pre.ids.session);
     } catch (error) {
       return mapDomainError(c, error);
     }
@@ -807,17 +775,17 @@ export function registerMemoryRoutes(app: Hono, ctx: AppRouteContext): void {
       // as on the normal path, never a silent "deduplicated" replay of a
       // different mutation.
       try {
-        const existing = repo.getMemoryOperationByKey(keyed.key.toLowerCase());
-        if (existing !== null && existing.sessionId === session.id) {
+        const existing = repo.getMemoryOperationByKey(pre.key.toLowerCase());
+        if (existing !== null && existing.sessionId === pre.ids.session) {
           const replay = memory.hashDrainingReplay({
-            kind: parsed.data.kind,
-            sessionId: session.id,
-            searchId: parsed.data.searchId,
-            ...(parsed.data.handle !== undefined
-              ? { handle: parsed.data.handle }
+            kind: pre.data.kind,
+            sessionId: pre.ids.session,
+            searchId: pre.data.searchId,
+            ...(pre.data.handle !== undefined
+              ? { handle: pre.data.handle }
               : {}),
-            ...(parsed.data.correctionBody !== undefined
-              ? { correctionBody: parsed.data.correctionBody }
+            ...(pre.data.correctionBody !== undefined
+              ? { correctionBody: pre.data.correctionBody }
               : {}),
           });
           if (replay === null) {
@@ -825,7 +793,7 @@ export function registerMemoryRoutes(app: Hono, ctx: AppRouteContext): void {
           }
           if (
             replay.requestHash !== existing.requestHash ||
-            existing.kind !== parsed.data.kind ||
+            existing.kind !== pre.data.kind ||
             existing.recordId !== replay.recordId
           ) {
             return memoryRouteError(c, "idempotency_conflict");
@@ -836,7 +804,7 @@ export function registerMemoryRoutes(app: Hono, ctx: AppRouteContext): void {
             deduplicated: true,
           });
           logger.info("http.memory.mutations", {
-            sessionId: session.id,
+            sessionId: pre.ids.session,
             status: 202,
             durationMs: Math.max(now() - started, 0),
           });
@@ -849,17 +817,15 @@ export function registerMemoryRoutes(app: Hono, ctx: AppRouteContext): void {
     }
     try {
       const out = await memory.stageMemoryMutation({
-        sessionId: session.id,
-        runId: parsed.data.runId,
-        kind: parsed.data.kind,
-        searchId: parsed.data.searchId,
-        ...(parsed.data.handle !== undefined
-          ? { handle: parsed.data.handle }
+        sessionId: pre.ids.session,
+        runId: pre.data.runId,
+        kind: pre.data.kind,
+        searchId: pre.data.searchId,
+        ...(pre.data.handle !== undefined ? { handle: pre.data.handle } : {}),
+        ...(pre.data.correctionBody !== undefined
+          ? { correctionBody: pre.data.correctionBody }
           : {}),
-        ...(parsed.data.correctionBody !== undefined
-          ? { correctionBody: parsed.data.correctionBody }
-          : {}),
-        idempotencyKey: keyed.key,
+        idempotencyKey: pre.key,
         // Trusted USER UI selection: hardcoded server-side for the HTTP
         // user path only. The model tool path hardcodes false instead.
         trustedSelection: true,
@@ -873,7 +839,7 @@ export function registerMemoryRoutes(app: Hono, ctx: AppRouteContext): void {
         deduplicated: out.deduplicated,
       });
       logger.info("http.memory.mutations", {
-        sessionId: session.id,
+        sessionId: pre.ids.session,
         status: 202,
         durationMs: Math.max(now() - started, 0),
       });
@@ -896,23 +862,20 @@ export function registerMemoryRoutes(app: Hono, ctx: AppRouteContext): void {
     if (memory === null) {
       return memoryUnavailable(c);
     }
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    const operation = requireUuid(c, c.req.param("operationId"), "operationId");
-    if ("response" in operation) {
-      return operation.response;
-    }
-    if (!strictQuery(c, []).ok) {
-      return validationError(c);
-    }
+    const pre = preflightRoute(c, {
+      uuids: [
+        ["session", "sessionId"],
+        ["operation", "operationId"],
+      ],
+      strictQuery: [],
+    });
+    if (!pre.ok) return pre.response;
     try {
-      repo.getSession(session.id);
+      repo.getSession(pre.ids.session);
     } catch (error) {
       return mapDomainError(c, error);
     }
-    const out = memory.getMemoryOperation(session.id, operation.id);
+    const out = memory.getMemoryOperation(pre.ids.session, pre.ids.operation);
     if (out === null) {
       return apiError(c, 404, "not_found", "resource not found");
     }

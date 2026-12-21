@@ -623,10 +623,7 @@ export async function stageMemoryMutation(
       input.kind === "record.retire"
         ? stableMemoryJobKey("retire", key)
         : stableMemoryJobKey("reactivate", key);
-    const params =
-      input.kind === "record.retire"
-        ? { id: identity.recordId, scope: ctx.scope, reasonCode }
-        : { id: identity.recordId, scope: ctx.scope, reasonCode };
+    const params = { id: identity.recordId, scope: ctx.scope, reasonCode };
     const requestJson = JSON.stringify({ op: input.kind, params });
     const staged = ctx.repo.stageMemoryMutationAtomic(
       {

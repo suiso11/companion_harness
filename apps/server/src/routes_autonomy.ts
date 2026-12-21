@@ -26,13 +26,11 @@ import {
 import type { Context, Hono } from "hono";
 import {
   mapDomainError,
-  parseJsonBodyFor,
   parseQuery,
-  readJsonBody,
-  requireIdempotencyKey,
-  requireUuid,
+  preflightKeyedJson,
+  preflightKeyedRaw,
+  preflightRoute,
   shuttingDown,
-  strictQuery,
   validationError,
 } from "./http_helpers.js";
 import type { AppRouteContext } from "./routes_context.js";
@@ -50,31 +48,22 @@ export function registerAutonomyRoutes(app: Hono, ctx: AppRouteContext): void {
 
   app.post("/api/sessions/:sessionId/purposes", async (c) => {
     const started = now();
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    const keyed = requireIdempotencyKey(c);
-    if ("response" in keyed) {
-      return keyed.response;
-    }
-    if (!strictQuery(c, []).ok) {
-      return validationError(c);
-    }
-    const parsed = await parseJsonBodyFor(c, PurposeCreateRequestSchema);
-    if (!parsed.ok) {
-      return parsed.response;
-    }
+    const pre = await preflightKeyedJson(c, {
+      uuids: [["session", "sessionId"]],
+      strictQuery: [],
+      schema: PurposeCreateRequestSchema,
+    });
+    if (!pre.ok) return pre.response;
     if (isDraining()) {
       return shuttingDown(c);
     }
     try {
-      const out = repo.createAutonomyPurpose(session.id, parsed.data, {
-        key: keyed.key,
+      const out = repo.createAutonomyPurpose(pre.ids.session, pre.data, {
+        key: pre.key,
         now: now(),
       });
       logger.info("http.autonomy.purposes.create", {
-        sessionId: session.id,
+        sessionId: pre.ids.session,
         status: out.status,
         durationMs: Math.max(now() - started, 0),
       });
@@ -86,20 +75,15 @@ export function registerAutonomyRoutes(app: Hono, ctx: AppRouteContext): void {
   });
 
   app.get("/api/sessions/:sessionId/purposes", (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    const query = strictQuery(c, ["limit"]);
-    if (!query.ok) {
-      return validationError(c);
-    }
+    const pre = preflightRoute(c, {
+      uuids: [["session", "sessionId"]],
+      strictQuery: ["limit"],
+    });
+    if (!pre.ok) return pre.response;
     try {
       return c.json(
-        repo.listAutonomyPurposes(session.id, {
-          ...(query.values.limit !== undefined
-            ? { limit: query.values.limit }
-            : {}),
+        repo.listAutonomyPurposes(pre.ids.session, {
+          ...(pre.query.limit !== undefined ? { limit: pre.query.limit } : {}),
         }),
         200,
       );
@@ -109,33 +93,32 @@ export function registerAutonomyRoutes(app: Hono, ctx: AppRouteContext): void {
   });
 
   app.get("/api/sessions/:sessionId/purposes/:purposeId", (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    const purpose = requireUuid(c, c.req.param("purposeId"), "purposeId");
-    if ("response" in purpose) {
-      return purpose.response;
-    }
-    if (!strictQuery(c, []).ok) {
-      return validationError(c);
-    }
+    const pre = preflightRoute(c, {
+      uuids: [
+        ["session", "sessionId"],
+        ["purpose", "purposeId"],
+      ],
+      strictQuery: [],
+    });
+    if (!pre.ok) return pre.response;
     try {
-      return c.json(repo.getAutonomyPurpose(session.id, purpose.id), 200);
+      return c.json(
+        repo.getAutonomyPurpose(pre.ids.session, pre.ids.purpose),
+        200,
+      );
     } catch (error) {
       return mapDomainError(c, error);
     }
   });
 
   app.get("/api/sessions/:sessionId/purposes/:purposeId/history", (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    const purpose = requireUuid(c, c.req.param("purposeId"), "purposeId");
-    if ("response" in purpose) {
-      return purpose.response;
-    }
+    const pre = preflightRoute(c, {
+      uuids: [
+        ["session", "sessionId"],
+        ["purpose", "purposeId"],
+      ],
+    });
+    if (!pre.ok) return pre.response;
     const parsed = parseQuery(
       c,
       ["afterSeq", "limit"],
@@ -146,7 +129,7 @@ export function registerAutonomyRoutes(app: Hono, ctx: AppRouteContext): void {
     }
     try {
       return c.json(
-        repo.getAutonomyPurposeHistory(session.id, purpose.id, {
+        repo.getAutonomyPurposeHistory(pre.ids.session, pre.ids.purpose, {
           afterSeq: parsed.data.afterSeq,
           limit: parsed.data.limit,
         }),
@@ -161,31 +144,23 @@ export function registerAutonomyRoutes(app: Hono, ctx: AppRouteContext): void {
     "/api/sessions/:sessionId/purposes/:purposeId/correct",
     async (c) => {
       const started = now();
-      const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-      if ("response" in session) {
-        return session.response;
-      }
-      const purpose = requireUuid(c, c.req.param("purposeId"), "purposeId");
-      if ("response" in purpose) {
-        return purpose.response;
-      }
-      const keyed = requireIdempotencyKey(c);
-      if ("response" in keyed) {
-        return keyed.response;
-      }
-      if (!strictQuery(c, []).ok) {
-        return validationError(c);
-      }
-      const raw = await readJsonBody(c);
-      if (!raw.ok) {
-        return validationError(c);
-      }
+      const pre = await preflightKeyedRaw(c, {
+        uuids: [
+          ["session", "sessionId"],
+          ["purpose", "purposeId"],
+        ],
+        strictQuery: [],
+      });
+      if (!pre.ok) return pre.response;
       // The path id is authoritative: the body carries the new statement but
       // never selects a different record (no latest-wins rebinding).
       const withId =
-        typeof raw.value === "object" && raw.value !== null
-          ? { ...(raw.value as Record<string, unknown>), purposeId: purpose.id }
-          : raw.value;
+        typeof pre.value === "object" && pre.value !== null
+          ? {
+              ...(pre.value as Record<string, unknown>),
+              purposeId: pre.ids.purpose,
+            }
+          : pre.value;
       if (PurposeCorrectRequestSchema.safeParse(withId).success !== true) {
         return validationError(c);
       }
@@ -193,12 +168,12 @@ export function registerAutonomyRoutes(app: Hono, ctx: AppRouteContext): void {
         return shuttingDown(c);
       }
       try {
-        const out = repo.correctAutonomyPurpose(session.id, withId, {
-          key: keyed.key,
+        const out = repo.correctAutonomyPurpose(pre.ids.session, withId, {
+          key: pre.key,
           now: now(),
         });
         logger.info("http.autonomy.purposes.correct", {
-          sessionId: session.id,
+          sessionId: pre.ids.session,
           status: out.status,
           durationMs: Math.max(now() - started, 0),
         });
@@ -212,37 +187,27 @@ export function registerAutonomyRoutes(app: Hono, ctx: AppRouteContext): void {
 
   app.post("/api/sessions/:sessionId/purposes/:purposeId/revoke", async (c) => {
     const started = now();
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    const purpose = requireUuid(c, c.req.param("purposeId"), "purposeId");
-    if ("response" in purpose) {
-      return purpose.response;
-    }
-    const keyed = requireIdempotencyKey(c);
-    if ("response" in keyed) {
-      return keyed.response;
-    }
-    if (!strictQuery(c, []).ok) {
-      return validationError(c);
-    }
-    const parsed = await parseJsonBodyFor(c, PurposeTransitionRequestSchema);
-    if (!parsed.ok) {
-      return parsed.response;
-    }
+    const pre = await preflightKeyedJson(c, {
+      uuids: [
+        ["session", "sessionId"],
+        ["purpose", "purposeId"],
+      ],
+      strictQuery: [],
+      schema: PurposeTransitionRequestSchema,
+    });
+    if (!pre.ok) return pre.response;
     if (isDraining()) {
       return shuttingDown(c);
     }
     try {
       const out = repo.revokeAutonomyPurpose(
-        session.id,
-        purpose.id,
-        parsed.data,
-        { key: keyed.key, now: now() },
+        pre.ids.session,
+        pre.ids.purpose,
+        pre.data,
+        { key: pre.key, now: now() },
       );
       logger.info("http.autonomy.purposes.revoke", {
-        sessionId: session.id,
+        sessionId: pre.ids.session,
         status: out.status,
         durationMs: Math.max(now() - started, 0),
       });
@@ -257,37 +222,27 @@ export function registerAutonomyRoutes(app: Hono, ctx: AppRouteContext): void {
     "/api/sessions/:sessionId/purposes/:purposeId/achieve",
     async (c) => {
       const started = now();
-      const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-      if ("response" in session) {
-        return session.response;
-      }
-      const purpose = requireUuid(c, c.req.param("purposeId"), "purposeId");
-      if ("response" in purpose) {
-        return purpose.response;
-      }
-      const keyed = requireIdempotencyKey(c);
-      if ("response" in keyed) {
-        return keyed.response;
-      }
-      if (!strictQuery(c, []).ok) {
-        return validationError(c);
-      }
-      const parsed = await parseJsonBodyFor(c, PurposeTransitionRequestSchema);
-      if (!parsed.ok) {
-        return parsed.response;
-      }
+      const pre = await preflightKeyedJson(c, {
+        uuids: [
+          ["session", "sessionId"],
+          ["purpose", "purposeId"],
+        ],
+        strictQuery: [],
+        schema: PurposeTransitionRequestSchema,
+      });
+      if (!pre.ok) return pre.response;
       if (isDraining()) {
         return shuttingDown(c);
       }
       try {
         const out = repo.achieveAutonomyPurpose(
-          session.id,
-          purpose.id,
-          parsed.data,
-          { key: keyed.key, now: now() },
+          pre.ids.session,
+          pre.ids.purpose,
+          pre.data,
+          { key: pre.key, now: now() },
         );
         logger.info("http.autonomy.purposes.achieve", {
-          sessionId: session.id,
+          sessionId: pre.ids.session,
           status: out.status,
           durationMs: Math.max(now() - started, 0),
         });
@@ -305,37 +260,27 @@ export function registerAutonomyRoutes(app: Hono, ctx: AppRouteContext): void {
   // until a person presses the confirmation button here.
   app.post("/api/sessions/:sessionId/goals/:goalId/confirm", async (c) => {
     const started = now();
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    const goal = requireUuid(c, c.req.param("goalId"), "goalId");
-    if ("response" in goal) {
-      return goal.response;
-    }
-    const keyed = requireIdempotencyKey(c);
-    if ("response" in keyed) {
-      return keyed.response;
-    }
-    if (!strictQuery(c, []).ok) {
-      return validationError(c);
-    }
-    const parsed = await parseJsonBodyFor(c, PurposeTransitionRequestSchema);
-    if (!parsed.ok) {
-      return parsed.response;
-    }
+    const pre = await preflightKeyedJson(c, {
+      uuids: [
+        ["session", "sessionId"],
+        ["goal", "goalId"],
+      ],
+      strictQuery: [],
+      schema: PurposeTransitionRequestSchema,
+    });
+    if (!pre.ok) return pre.response;
     if (isDraining()) {
       return shuttingDown(c);
     }
     try {
       const out = repo.confirmAutonomyPurpose(
-        session.id,
-        goal.id,
-        parsed.data,
-        { key: keyed.key, now: now() },
+        pre.ids.session,
+        pre.ids.goal,
+        pre.data,
+        { key: pre.key, now: now() },
       );
       logger.info("http.autonomy.goals.confirm", {
-        sessionId: session.id,
+        sessionId: pre.ids.session,
         status: out.status,
         durationMs: Math.max(now() - started, 0),
       });
@@ -347,15 +292,13 @@ export function registerAutonomyRoutes(app: Hono, ctx: AppRouteContext): void {
   });
 
   app.get("/api/sessions/:sessionId/purpose-conflicts", (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    if (!strictQuery(c, []).ok) {
-      return validationError(c);
-    }
+    const pre = preflightRoute(c, {
+      uuids: [["session", "sessionId"]],
+      strictQuery: [],
+    });
+    if (!pre.ok) return pre.response;
     try {
-      return c.json(repo.listAutonomyPurposeConflicts(session.id), 200);
+      return c.json(repo.listAutonomyPurposeConflicts(pre.ids.session), 200);
     } catch (error) {
       return mapDomainError(c, error);
     }
@@ -367,34 +310,26 @@ export function registerAutonomyRoutes(app: Hono, ctx: AppRouteContext): void {
   // 409; recording grants no authority and never auto-resolves anything.
   app.post("/api/sessions/:sessionId/purpose-conflicts", async (c) => {
     const started = now();
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    const keyed = requireIdempotencyKey(c);
-    if ("response" in keyed) {
-      return keyed.response;
-    }
-    if (!strictQuery(c, []).ok) {
-      return validationError(c);
-    }
-    const parsed = await parseJsonBodyFor(
-      c,
-      PurposeConflictRecordRequestSchema,
-    );
-    if (!parsed.ok) {
-      return parsed.response;
-    }
+    const pre = await preflightKeyedJson(c, {
+      uuids: [["session", "sessionId"]],
+      strictQuery: [],
+      schema: PurposeConflictRecordRequestSchema,
+    });
+    if (!pre.ok) return pre.response;
     if (isDraining()) {
       return shuttingDown(c);
     }
     try {
-      const out = repo.recordAutonomyPurposeConflict(session.id, parsed.data, {
-        key: keyed.key,
-        now: now(),
-      });
+      const out = repo.recordAutonomyPurposeConflict(
+        pre.ids.session,
+        pre.data,
+        {
+          key: pre.key,
+          now: now(),
+        },
+      );
       logger.info("http.autonomy.purposes.conflict.record", {
-        sessionId: session.id,
+        sessionId: pre.ids.session,
         status: out.status,
         durationMs: Math.max(now() - started, 0),
       });
@@ -407,31 +342,22 @@ export function registerAutonomyRoutes(app: Hono, ctx: AppRouteContext): void {
 
   app.post("/api/sessions/:sessionId/tasks", async (c) => {
     const started = now();
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    const keyed = requireIdempotencyKey(c);
-    if ("response" in keyed) {
-      return keyed.response;
-    }
-    if (!strictQuery(c, []).ok) {
-      return validationError(c);
-    }
-    const parsed = await parseJsonBodyFor(c, TaskCreateRequestSchema);
-    if (!parsed.ok) {
-      return parsed.response;
-    }
+    const pre = await preflightKeyedJson(c, {
+      uuids: [["session", "sessionId"]],
+      strictQuery: [],
+      schema: TaskCreateRequestSchema,
+    });
+    if (!pre.ok) return pre.response;
     if (isDraining()) {
       return shuttingDown(c);
     }
     try {
-      const out = repo.createAutonomyTask(session.id, parsed.data, {
-        key: keyed.key,
+      const out = repo.createAutonomyTask(pre.ids.session, pre.data, {
+        key: pre.key,
         now: now(),
       });
       logger.info("http.autonomy.tasks.create", {
-        sessionId: session.id,
+        sessionId: pre.ids.session,
         status: out.status,
         durationMs: Math.max(now() - started, 0),
       });
@@ -443,10 +369,8 @@ export function registerAutonomyRoutes(app: Hono, ctx: AppRouteContext): void {
   });
 
   app.get("/api/sessions/:sessionId/tasks", (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
+    const pre = preflightRoute(c, { uuids: [["session", "sessionId"]] });
+    if (!pre.ok) return pre.response;
     const parsed = parseQuery(
       c,
       ["limit", "status", "kind"],
@@ -456,40 +380,36 @@ export function registerAutonomyRoutes(app: Hono, ctx: AppRouteContext): void {
       return parsed.response;
     }
     try {
-      return c.json(repo.listAutonomyTasks(session.id, parsed.data), 200);
+      return c.json(repo.listAutonomyTasks(pre.ids.session, parsed.data), 200);
     } catch (error) {
       return mapDomainError(c, error);
     }
   });
 
   app.get("/api/sessions/:sessionId/tasks/:taskId", (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    const task = requireUuid(c, c.req.param("taskId"), "taskId");
-    if ("response" in task) {
-      return task.response;
-    }
-    if (!strictQuery(c, []).ok) {
-      return validationError(c);
-    }
+    const pre = preflightRoute(c, {
+      uuids: [
+        ["session", "sessionId"],
+        ["task", "taskId"],
+      ],
+      strictQuery: [],
+    });
+    if (!pre.ok) return pre.response;
     try {
-      return c.json(repo.getAutonomyTask(session.id, task.id), 200);
+      return c.json(repo.getAutonomyTask(pre.ids.session, pre.ids.task), 200);
     } catch (error) {
       return mapDomainError(c, error);
     }
   });
 
   app.get("/api/sessions/:sessionId/tasks/:taskId/history", (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    const task = requireUuid(c, c.req.param("taskId"), "taskId");
-    if ("response" in task) {
-      return task.response;
-    }
+    const pre = preflightRoute(c, {
+      uuids: [
+        ["session", "sessionId"],
+        ["task", "taskId"],
+      ],
+    });
+    if (!pre.ok) return pre.response;
     const parsed = parseQuery(
       c,
       ["afterSeq", "limit"],
@@ -500,7 +420,7 @@ export function registerAutonomyRoutes(app: Hono, ctx: AppRouteContext): void {
     }
     try {
       return c.json(
-        repo.getAutonomyTaskHistory(session.id, task.id, {
+        repo.getAutonomyTaskHistory(pre.ids.session, pre.ids.task, {
           afterSeq: parsed.data.afterSeq,
           limit: parsed.data.limit,
         }),
@@ -522,61 +442,57 @@ export function registerAutonomyRoutes(app: Hono, ctx: AppRouteContext): void {
           : TaskTransitionRequestSchema;
     return async (c) => {
       const started = now();
-      const session = requireUuid(
-        c,
-        c.req.param("sessionId") ?? "",
-        "sessionId",
-      );
-      if ("response" in session) {
-        return session.response;
-      }
-      const task = requireUuid(c, c.req.param("taskId") ?? "", "taskId");
-      if ("response" in task) {
-        return task.response;
-      }
-      const keyed = requireIdempotencyKey(c);
-      if ("response" in keyed) {
-        return keyed.response;
-      }
-      if (!strictQuery(c, []).ok) {
-        return validationError(c);
-      }
-      const parsed = await parseJsonBodyFor(c, schema);
-      if (!parsed.ok) {
-        return parsed.response;
-      }
+      const pre = await preflightKeyedJson(c, {
+        uuids: [
+          ["session", "sessionId"],
+          ["task", "taskId"],
+        ],
+        strictQuery: [],
+        schema,
+      });
+      if (!pre.ok) return pre.response;
       if (isDraining()) {
         return shuttingDown(c);
       }
       try {
-        const options = { key: keyed.key, now: now() };
+        const options = { key: pre.key, now: now() };
         const out =
           op === "start"
-            ? repo.startAutonomyTask(session.id, task.id, parsed.data, options)
+            ? repo.startAutonomyTask(
+                pre.ids.session,
+                pre.ids.task,
+                pre.data,
+                options,
+              )
             : op === "hold"
-              ? repo.holdAutonomyTask(session.id, task.id, parsed.data, options)
+              ? repo.holdAutonomyTask(
+                  pre.ids.session,
+                  pre.ids.task,
+                  pre.data,
+                  options,
+                )
               : op === "resume"
                 ? repo.resumeAutonomyTask(
-                    session.id,
-                    task.id,
-                    parsed.data,
+                    pre.ids.session,
+                    pre.ids.task,
+                    pre.data,
                     options,
                   )
                 : op === "complete"
                   ? repo.completeAutonomyTask(
-                      session.id,
-                      task.id,
-                      parsed.data,
+                      pre.ids.session,
+                      pre.ids.task,
+                      pre.data,
                       options,
                     )
                   : repo.cancelAutonomyTask(
-                      session.id,
-                      task.id,
-                      parsed.data,
+                      pre.ids.session,
+                      pre.ids.task,
+                      pre.data,
                       options,
                     );
         logger.info("http.autonomy.tasks.transition", {
-          sessionId: session.id,
+          sessionId: pre.ids.session,
           status: out.status,
           durationMs: Math.max(now() - started, 0),
         });
@@ -622,25 +538,20 @@ export function registerAutonomyRoutes(app: Hono, ctx: AppRouteContext): void {
   // Recorded `permission` adoptions stay claims only (no grant anywhere).
 
   app.get("/api/sessions/:sessionId/conversation-proposals", (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    const query = strictQuery(c, ["limit", "cursor", "status"]);
-    if (!query.ok) {
-      return validationError(c);
-    }
+    const pre = preflightRoute(c, {
+      uuids: [["session", "sessionId"]],
+      strictQuery: ["limit", "cursor", "status"],
+    });
+    if (!pre.ok) return pre.response;
     try {
       return c.json(
-        repo.listConversationProposals(session.id, {
-          ...(query.values.limit !== undefined
-            ? { limit: query.values.limit }
+        repo.listConversationProposals(pre.ids.session, {
+          ...(pre.query.limit !== undefined ? { limit: pre.query.limit } : {}),
+          ...(pre.query.cursor !== undefined
+            ? { cursor: pre.query.cursor }
             : {}),
-          ...(query.values.cursor !== undefined
-            ? { cursor: query.values.cursor }
-            : {}),
-          ...(query.values.status !== undefined
-            ? { status: query.values.status }
+          ...(pre.query.status !== undefined
+            ? { status: pre.query.status }
             : {}),
         }),
         200,
@@ -653,20 +564,17 @@ export function registerAutonomyRoutes(app: Hono, ctx: AppRouteContext): void {
   app.get(
     "/api/sessions/:sessionId/conversation-proposals/:proposalId",
     (c) => {
-      const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-      if ("response" in session) {
-        return session.response;
-      }
-      const proposal = requireUuid(c, c.req.param("proposalId"), "proposalId");
-      if ("response" in proposal) {
-        return proposal.response;
-      }
-      if (!strictQuery(c, []).ok) {
-        return validationError(c);
-      }
+      const pre = preflightRoute(c, {
+        uuids: [
+          ["session", "sessionId"],
+          ["proposal", "proposalId"],
+        ],
+        strictQuery: [],
+      });
+      if (!pre.ok) return pre.response;
       try {
         return c.json(
-          repo.getConversationProposal(session.id, proposal.id),
+          repo.getConversationProposal(pre.ids.session, pre.ids.proposal),
           200,
         );
       } catch (error) {
@@ -679,40 +587,27 @@ export function registerAutonomyRoutes(app: Hono, ctx: AppRouteContext): void {
     "/api/sessions/:sessionId/conversation-proposals/:proposalId/accept",
     async (c) => {
       const started = now();
-      const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-      if ("response" in session) {
-        return session.response;
-      }
-      const proposal = requireUuid(c, c.req.param("proposalId"), "proposalId");
-      if ("response" in proposal) {
-        return proposal.response;
-      }
-      const keyed = requireIdempotencyKey(c);
-      if ("response" in keyed) {
-        return keyed.response;
-      }
-      if (!strictQuery(c, []).ok) {
-        return validationError(c);
-      }
-      const parsed = await parseJsonBodyFor(
-        c,
-        ConversationProposalAcceptRequestSchema,
-      );
-      if (!parsed.ok) {
-        return parsed.response;
-      }
+      const pre = await preflightKeyedJson(c, {
+        uuids: [
+          ["session", "sessionId"],
+          ["proposal", "proposalId"],
+        ],
+        strictQuery: [],
+        schema: ConversationProposalAcceptRequestSchema,
+      });
+      if (!pre.ok) return pre.response;
       if (isDraining()) {
         return shuttingDown(c);
       }
       try {
         const out = repo.acceptConversationProposal(
-          session.id,
-          proposal.id,
-          parsed.data,
-          { key: keyed.key, now: now() },
+          pre.ids.session,
+          pre.ids.proposal,
+          pre.data,
+          { key: pre.key, now: now() },
         );
         logger.info("http.proposals.conversation.accept", {
-          sessionId: session.id,
+          sessionId: pre.ids.session,
           status: out.status,
           durationMs: Math.max(now() - started, 0),
         });
@@ -728,40 +623,27 @@ export function registerAutonomyRoutes(app: Hono, ctx: AppRouteContext): void {
     "/api/sessions/:sessionId/conversation-proposals/:proposalId/reject",
     async (c) => {
       const started = now();
-      const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-      if ("response" in session) {
-        return session.response;
-      }
-      const proposal = requireUuid(c, c.req.param("proposalId"), "proposalId");
-      if ("response" in proposal) {
-        return proposal.response;
-      }
-      const keyed = requireIdempotencyKey(c);
-      if ("response" in keyed) {
-        return keyed.response;
-      }
-      if (!strictQuery(c, []).ok) {
-        return validationError(c);
-      }
-      const parsed = await parseJsonBodyFor(
-        c,
-        ConversationProposalRejectRequestSchema,
-      );
-      if (!parsed.ok) {
-        return parsed.response;
-      }
+      const pre = await preflightKeyedJson(c, {
+        uuids: [
+          ["session", "sessionId"],
+          ["proposal", "proposalId"],
+        ],
+        strictQuery: [],
+        schema: ConversationProposalRejectRequestSchema,
+      });
+      if (!pre.ok) return pre.response;
       if (isDraining()) {
         return shuttingDown(c);
       }
       try {
         const out = repo.rejectConversationProposal(
-          session.id,
-          proposal.id,
-          parsed.data,
-          { key: keyed.key, now: now() },
+          pre.ids.session,
+          pre.ids.proposal,
+          pre.data,
+          { key: pre.key, now: now() },
         );
         logger.info("http.proposals.conversation.reject", {
-          sessionId: session.id,
+          sessionId: pre.ids.session,
           status: out.status,
           durationMs: Math.max(now() - started, 0),
         });
@@ -783,38 +665,23 @@ export function registerAutonomyRoutes(app: Hono, ctx: AppRouteContext): void {
   // evidence counts); refuted is never surfaced as fact. Routine learning
   // writes NO notifications and never touches control/grants/budget.
   app.get("/api/sessions/:sessionId/learning/hypotheses", (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    const query = strictQuery(c, [
-      "limit",
-      "cursor",
-      "scope",
-      "status",
-      "kind",
-    ]);
-    if (!query.ok) {
-      return validationError(c);
-    }
+    const pre = preflightRoute(c, {
+      uuids: [["session", "sessionId"]],
+      strictQuery: ["limit", "cursor", "scope", "status", "kind"],
+    });
+    if (!pre.ok) return pre.response;
     try {
       return c.json(
-        repo.listLearningHypotheses(session.id, {
-          ...(query.values.limit !== undefined
-            ? { limit: query.values.limit }
+        repo.listLearningHypotheses(pre.ids.session, {
+          ...(pre.query.limit !== undefined ? { limit: pre.query.limit } : {}),
+          ...(pre.query.cursor !== undefined
+            ? { cursor: pre.query.cursor }
             : {}),
-          ...(query.values.cursor !== undefined
-            ? { cursor: query.values.cursor }
+          ...(pre.query.scope !== undefined ? { scope: pre.query.scope } : {}),
+          ...(pre.query.status !== undefined
+            ? { status: pre.query.status }
             : {}),
-          ...(query.values.scope !== undefined
-            ? { scope: query.values.scope }
-            : {}),
-          ...(query.values.status !== undefined
-            ? { status: query.values.status }
-            : {}),
-          ...(query.values.kind !== undefined
-            ? { kind: query.values.kind }
-            : {}),
+          ...(pre.query.kind !== undefined ? { kind: pre.query.kind } : {}),
         }),
         200,
       );
@@ -825,34 +692,22 @@ export function registerAutonomyRoutes(app: Hono, ctx: AppRouteContext): void {
 
   app.post("/api/sessions/:sessionId/learning/hypotheses", async (c) => {
     const started = now();
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    const keyed = requireIdempotencyKey(c);
-    if ("response" in keyed) {
-      return keyed.response;
-    }
-    if (!strictQuery(c, []).ok) {
-      return validationError(c);
-    }
-    const parsed = await parseJsonBodyFor(
-      c,
-      LearningHypothesisCreateRequestSchema,
-    );
-    if (!parsed.ok) {
-      return parsed.response;
-    }
+    const pre = await preflightKeyedJson(c, {
+      uuids: [["session", "sessionId"]],
+      strictQuery: [],
+      schema: LearningHypothesisCreateRequestSchema,
+    });
+    if (!pre.ok) return pre.response;
     if (isDraining()) {
       return shuttingDown(c);
     }
     try {
-      const out = repo.createLearningHypothesis(session.id, parsed.data, {
-        key: keyed.key,
+      const out = repo.createLearningHypothesis(pre.ids.session, pre.data, {
+        key: pre.key,
         now: now(),
       });
       logger.info("http.learning.hypotheses.create", {
-        sessionId: session.id,
+        sessionId: pre.ids.session,
         status: out.status,
         durationMs: Math.max(now() - started, 0),
       });
@@ -863,23 +718,19 @@ export function registerAutonomyRoutes(app: Hono, ctx: AppRouteContext): void {
   });
 
   app.get("/api/sessions/:sessionId/learning/hypotheses/:hypothesisId", (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    const hypothesis = requireUuid(
-      c,
-      c.req.param("hypothesisId"),
-      "hypothesisId",
-    );
-    if ("response" in hypothesis) {
-      return hypothesis.response;
-    }
-    if (!strictQuery(c, []).ok) {
-      return validationError(c);
-    }
+    const pre = preflightRoute(c, {
+      uuids: [
+        ["session", "sessionId"],
+        ["hypothesis", "hypothesisId"],
+      ],
+      strictQuery: [],
+    });
+    if (!pre.ok) return pre.response;
     try {
-      return c.json(repo.getLearningHypothesis(session.id, hypothesis.id), 200);
+      return c.json(
+        repo.getLearningHypothesis(pre.ids.session, pre.ids.hypothesis),
+        200,
+      );
     } catch (error) {
       return mapDomainError(c, error);
     }
@@ -888,32 +739,28 @@ export function registerAutonomyRoutes(app: Hono, ctx: AppRouteContext): void {
   app.get(
     "/api/sessions/:sessionId/learning/hypotheses/:hypothesisId/evidence",
     (c) => {
-      const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-      if ("response" in session) {
-        return session.response;
-      }
-      const hypothesis = requireUuid(
-        c,
-        c.req.param("hypothesisId"),
-        "hypothesisId",
-      );
-      if ("response" in hypothesis) {
-        return hypothesis.response;
-      }
-      const listQuery = strictQuery(c, ["limit", "cursor"]);
-      if (!listQuery.ok) {
-        return validationError(c);
-      }
+      const pre = preflightRoute(c, {
+        uuids: [
+          ["session", "sessionId"],
+          ["hypothesis", "hypothesisId"],
+        ],
+        strictQuery: ["limit", "cursor"],
+      });
+      if (!pre.ok) return pre.response;
       try {
         return c.json(
-          repo.listLearningHypothesisEvidence(session.id, hypothesis.id, {
-            ...(listQuery.values.limit !== undefined
-              ? { limit: listQuery.values.limit }
-              : {}),
-            ...(listQuery.values.cursor !== undefined
-              ? { cursor: listQuery.values.cursor }
-              : {}),
-          }),
+          repo.listLearningHypothesisEvidence(
+            pre.ids.session,
+            pre.ids.hypothesis,
+            {
+              ...(pre.query.limit !== undefined
+                ? { limit: pre.query.limit }
+                : {}),
+              ...(pre.query.cursor !== undefined
+                ? { cursor: pre.query.cursor }
+                : {}),
+            },
+          ),
           200,
         );
       } catch (error) {
@@ -937,45 +784,31 @@ export function registerAutonomyRoutes(app: Hono, ctx: AppRouteContext): void {
       `/api/sessions/:sessionId/learning/hypotheses/:hypothesisId/${suffix}`,
       async (c) => {
         const started = now();
-        const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-        if ("response" in session) {
-          return session.response;
-        }
-        const hypothesis = requireUuid(
-          c,
-          c.req.param("hypothesisId"),
-          "hypothesisId",
-        );
-        if ("response" in hypothesis) {
-          return hypothesis.response;
-        }
-        const keyed = requireIdempotencyKey(c);
-        if ("response" in keyed) {
-          return keyed.response;
-        }
-        if (!strictQuery(c, []).ok) {
-          return validationError(c);
-        }
         const schema =
           schemaName === "transition"
             ? LearningHypothesisTransitionRequestSchema
             : schemaName === "evidence"
               ? LearningEvidenceAttachRequestSchema
               : LearningHypothesisDecisionRequestSchema;
-        const parsed = await parseJsonBodyFor(c, schema);
-        if (!parsed.ok) {
-          return parsed.response;
-        }
+        const pre = await preflightKeyedJson(c, {
+          uuids: [
+            ["session", "sessionId"],
+            ["hypothesis", "hypothesisId"],
+          ],
+          strictQuery: [],
+          schema,
+        });
+        if (!pre.ok) return pre.response;
         if (isDraining()) {
           return shuttingDown(c);
         }
         try {
-          const out = apply(session.id, hypothesis.id, parsed.data, {
-            key: keyed.key,
+          const out = apply(pre.ids.session, pre.ids.hypothesis, pre.data, {
+            key: pre.key,
             now: now(),
           });
           logger.info(logName, {
-            sessionId: session.id,
+            sessionId: pre.ids.session,
             status: out.status,
             durationMs: Math.max(now() - started, 0),
           });
@@ -1036,25 +869,20 @@ export function registerAutonomyRoutes(app: Hono, ctx: AppRouteContext): void {
   // 404s, CAS 409s. Sandbox claims never imply production; boundary flags
   // are recorded claims requiring separate authorization.
   app.get("/api/sessions/:sessionId/handoffs", (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    const query = strictQuery(c, ["limit", "cursor", "status"]);
-    if (!query.ok) {
-      return validationError(c);
-    }
+    const pre = preflightRoute(c, {
+      uuids: [["session", "sessionId"]],
+      strictQuery: ["limit", "cursor", "status"],
+    });
+    if (!pre.ok) return pre.response;
     try {
       return c.json(
-        repo.listHandoffs(session.id, {
-          ...(query.values.limit !== undefined
-            ? { limit: query.values.limit }
+        repo.listHandoffs(pre.ids.session, {
+          ...(pre.query.limit !== undefined ? { limit: pre.query.limit } : {}),
+          ...(pre.query.cursor !== undefined
+            ? { cursor: pre.query.cursor }
             : {}),
-          ...(query.values.cursor !== undefined
-            ? { cursor: query.values.cursor }
-            : {}),
-          ...(query.values.status !== undefined
-            ? { status: query.values.status }
+          ...(pre.query.status !== undefined
+            ? { status: pre.query.status }
             : {}),
         }),
         200,
@@ -1066,31 +894,22 @@ export function registerAutonomyRoutes(app: Hono, ctx: AppRouteContext): void {
 
   app.post("/api/sessions/:sessionId/handoffs", async (c) => {
     const started = now();
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    const keyed = requireIdempotencyKey(c);
-    if ("response" in keyed) {
-      return keyed.response;
-    }
-    if (!strictQuery(c, []).ok) {
-      return validationError(c);
-    }
-    const parsed = await parseJsonBodyFor(c, HandoffCreateRequestSchema);
-    if (!parsed.ok) {
-      return parsed.response;
-    }
+    const pre = await preflightKeyedJson(c, {
+      uuids: [["session", "sessionId"]],
+      strictQuery: [],
+      schema: HandoffCreateRequestSchema,
+    });
+    if (!pre.ok) return pre.response;
     if (isDraining()) {
       return shuttingDown(c);
     }
     try {
-      const out = repo.createHandoff(session.id, parsed.data, {
-        key: keyed.key,
+      const out = repo.createHandoff(pre.ids.session, pre.data, {
+        key: pre.key,
         now: now(),
       });
       logger.info("http.handoffs.create", {
-        sessionId: session.id,
+        sessionId: pre.ids.session,
         status: out.status,
         durationMs: Math.max(now() - started, 0),
       });
@@ -1101,19 +920,16 @@ export function registerAutonomyRoutes(app: Hono, ctx: AppRouteContext): void {
   });
 
   app.get("/api/sessions/:sessionId/handoffs/:handoffId", (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    const handoff = requireUuid(c, c.req.param("handoffId"), "handoffId");
-    if ("response" in handoff) {
-      return handoff.response;
-    }
-    if (!strictQuery(c, []).ok) {
-      return validationError(c);
-    }
+    const pre = preflightRoute(c, {
+      uuids: [
+        ["session", "sessionId"],
+        ["handoff", "handoffId"],
+      ],
+      strictQuery: [],
+    });
+    if (!pre.ok) return pre.response;
     try {
-      return c.json(repo.getHandoff(session.id, handoff.id), 200);
+      return c.json(repo.getHandoff(pre.ids.session, pre.ids.handoff), 200);
     } catch (error) {
       return mapDomainError(c, error);
     }
@@ -1123,57 +939,54 @@ export function registerAutonomyRoutes(app: Hono, ctx: AppRouteContext): void {
   // Execution is NOT automated by this export: the human hands the task
   // over and records verified outcomes back through the routes above.
   app.get("/api/sessions/:sessionId/handoffs/:handoffId/spec", (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    const handoff = requireUuid(c, c.req.param("handoffId"), "handoffId");
-    if ("response" in handoff) {
-      return handoff.response;
-    }
-    if (!strictQuery(c, []).ok) {
-      return validationError(c);
-    }
+    const pre = preflightRoute(c, {
+      uuids: [
+        ["session", "sessionId"],
+        ["handoff", "handoffId"],
+      ],
+      strictQuery: [],
+    });
+    if (!pre.ok) return pre.response;
     try {
-      return c.text(repo.getHandoffSpec(session.id, handoff.id), 200);
+      return c.text(repo.getHandoffSpec(pre.ids.session, pre.ids.handoff), 200);
     } catch (error) {
       return mapDomainError(c, error);
     }
   });
 
   app.get("/api/sessions/:sessionId/handoffs/:handoffId/events", (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    const handoff = requireUuid(c, c.req.param("handoffId"), "handoffId");
-    if ("response" in handoff) {
-      return handoff.response;
-    }
-    if (!strictQuery(c, []).ok) {
-      return validationError(c);
-    }
+    const pre = preflightRoute(c, {
+      uuids: [
+        ["session", "sessionId"],
+        ["handoff", "handoffId"],
+      ],
+      strictQuery: [],
+    });
+    if (!pre.ok) return pre.response;
     try {
-      return c.json(repo.listHandoffEvents(session.id, handoff.id), 200);
+      return c.json(
+        repo.listHandoffEvents(pre.ids.session, pre.ids.handoff),
+        200,
+      );
     } catch (error) {
       return mapDomainError(c, error);
     }
   });
 
   app.get("/api/sessions/:sessionId/handoffs/:handoffId/attempts", (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    const handoff = requireUuid(c, c.req.param("handoffId"), "handoffId");
-    if ("response" in handoff) {
-      return handoff.response;
-    }
-    if (!strictQuery(c, []).ok) {
-      return validationError(c);
-    }
+    const pre = preflightRoute(c, {
+      uuids: [
+        ["session", "sessionId"],
+        ["handoff", "handoffId"],
+      ],
+      strictQuery: [],
+    });
+    if (!pre.ok) return pre.response;
     try {
-      return c.json(repo.listHandoffAttempts(session.id, handoff.id), 200);
+      return c.json(
+        repo.listHandoffAttempts(pre.ids.session, pre.ids.handoff),
+        200,
+      );
     } catch (error) {
       return mapDomainError(c, error);
     }
@@ -1194,21 +1007,6 @@ export function registerAutonomyRoutes(app: Hono, ctx: AppRouteContext): void {
       `/api/sessions/:sessionId/handoffs/:handoffId/${suffix}`,
       async (c) => {
         const started = now();
-        const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-        if ("response" in session) {
-          return session.response;
-        }
-        const handoff = requireUuid(c, c.req.param("handoffId"), "handoffId");
-        if ("response" in handoff) {
-          return handoff.response;
-        }
-        const keyed = requireIdempotencyKey(c);
-        if ("response" in keyed) {
-          return keyed.response;
-        }
-        if (!strictQuery(c, []).ok) {
-          return validationError(c);
-        }
         const schema =
           schemaName === "dispatch"
             ? HandoffDispatchRequestSchema
@@ -1219,20 +1017,25 @@ export function registerAutonomyRoutes(app: Hono, ctx: AppRouteContext): void {
                 : schemaName === "attempt"
                   ? HandoffAttemptRequestSchema
                   : HandoffTransitionRequestSchema;
-        const parsed = await parseJsonBodyFor(c, schema);
-        if (!parsed.ok) {
-          return parsed.response;
-        }
+        const pre = await preflightKeyedJson(c, {
+          uuids: [
+            ["session", "sessionId"],
+            ["handoff", "handoffId"],
+          ],
+          strictQuery: [],
+          schema,
+        });
+        if (!pre.ok) return pre.response;
         if (isDraining()) {
           return shuttingDown(c);
         }
         try {
-          const out = apply(session.id, handoff.id, parsed.data, {
-            key: keyed.key,
+          const out = apply(pre.ids.session, pre.ids.handoff, pre.data, {
+            key: pre.key,
             now: now(),
           });
           logger.info(logName, {
-            sessionId: session.id,
+            sessionId: pre.ids.session,
             status: out.status,
             durationMs: Math.max(now() - started, 0),
           });
@@ -1302,9 +1105,8 @@ export function registerAutonomyRoutes(app: Hono, ctx: AppRouteContext): void {
   );
 
   app.get("/api/autonomy/control", (c) => {
-    if (!strictQuery(c, []).ok) {
-      return validationError(c);
-    }
+    const pre = preflightRoute(c, { strictQuery: [] });
+    if (!pre.ok) return pre.response;
     try {
       return c.json(repo.getAutonomyControlState(), 200);
     } catch (error) {
@@ -1314,23 +1116,17 @@ export function registerAutonomyRoutes(app: Hono, ctx: AppRouteContext): void {
 
   app.post("/api/autonomy/control", async (c) => {
     const started = now();
-    const keyed = requireIdempotencyKey(c);
-    if ("response" in keyed) {
-      return keyed.response;
-    }
-    if (!strictQuery(c, []).ok) {
-      return validationError(c);
-    }
-    const parsed = await parseJsonBodyFor(c, AutonomyControlSetRequestSchema);
-    if (!parsed.ok) {
-      return parsed.response;
-    }
+    const pre = await preflightKeyedJson(c, {
+      strictQuery: [],
+      schema: AutonomyControlSetRequestSchema,
+    });
+    if (!pre.ok) return pre.response;
     if (isDraining()) {
       return shuttingDown(c);
     }
     try {
-      const out = repo.setAutonomyControlState(parsed.data, {
-        key: keyed.key,
+      const out = repo.setAutonomyControlState(pre.data, {
+        key: pre.key,
         now: now(),
       });
       logger.info("http.autonomy.control", {
@@ -1350,16 +1146,12 @@ export function registerAutonomyRoutes(app: Hono, ctx: AppRouteContext): void {
   });
 
   app.get("/api/autonomy/activity", (c) => {
-    const query = strictQuery(c, ["limit"]);
-    if (!query.ok) {
-      return validationError(c);
-    }
+    const pre = preflightRoute(c, { strictQuery: ["limit"] });
+    if (!pre.ok) return pre.response;
     try {
       return c.json(
         repo.listAutonomyActivityLog({
-          ...(query.values.limit !== undefined
-            ? { limit: query.values.limit }
-            : {}),
+          ...(pre.query.limit !== undefined ? { limit: pre.query.limit } : {}),
         }),
         200,
       );

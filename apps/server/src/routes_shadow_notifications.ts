@@ -19,12 +19,10 @@ import { z } from "zod";
 import { effectiveCursor } from "../../web/src/lib/reducer.js";
 import {
   mapDomainError,
-  parseJsonBodyFor,
   parseQuery,
-  requireIdempotencyKey,
-  requireUuid,
+  preflightKeyedJson,
+  preflightRoute,
   shuttingDown,
-  strictQuery,
   validationError,
 } from "./http_helpers.js";
 import type { AppRouteContext } from "./routes_context.js";
@@ -53,36 +51,31 @@ export function registerShadowNotificationRoutes(
 
   app.post("/api/sessions/:sessionId/shadow-jobs", async (c) => {
     const started = now();
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    const keyed = requireIdempotencyKey(c);
-    if ("response" in keyed) {
-      return keyed.response;
-    }
-    if (!strictQuery(c, []).ok) {
-      return validationError(c);
-    }
-    const parsed = await parseJsonBodyFor(c, ShadowExplicitRequestSchema);
-    if (!parsed.ok) {
-      return parsed.response;
-    }
+    const pre = await preflightKeyedJson(c, {
+      uuids: [["session", "sessionId"]],
+      strictQuery: [],
+      schema: ShadowExplicitRequestSchema,
+    });
+    if (!pre.ok) return pre.response;
     if (isDraining()) {
       // Draining replay-first (consistent with message/retry admission):
       // an already-ACCEPTED key replays its stored response verbatim; a
       // fresh key is rejected with 503 and persists nothing.
       try {
         const stored = repo.lookupIdempotencyForSession(
-          session.id,
-          keyed.key,
-          shadowRequestScope(session.id),
+          pre.ids.session,
+          pre.key,
+          shadowRequestScope(pre.ids.session),
         );
         if (stored.found) {
-          const out = repo.requestShadowDeliberation(session.id, parsed.data, {
-            key: keyed.key,
-            now: now(),
-          });
+          const out = repo.requestShadowDeliberation(
+            pre.ids.session,
+            pre.data,
+            {
+              key: pre.key,
+              now: now(),
+            },
+          );
           return c.json(out.body, out.status as 201);
         }
       } catch {
@@ -91,12 +84,12 @@ export function registerShadowNotificationRoutes(
       return shuttingDown(c);
     }
     try {
-      const out = repo.requestShadowDeliberation(session.id, parsed.data, {
-        key: keyed.key,
+      const out = repo.requestShadowDeliberation(pre.ids.session, pre.data, {
+        key: pre.key,
         now: now(),
       });
       logger.info("http.shadow.jobs.request", {
-        sessionId: session.id,
+        sessionId: pre.ids.session,
         status: out.status,
         durationMs: Math.max(now() - started, 0),
       });
@@ -108,20 +101,15 @@ export function registerShadowNotificationRoutes(
   });
 
   app.get("/api/sessions/:sessionId/shadow-jobs", (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    const query = strictQuery(c, ["limit"]);
-    if (!query.ok) {
-      return validationError(c);
-    }
+    const pre = preflightRoute(c, {
+      uuids: [["session", "sessionId"]],
+      strictQuery: ["limit"],
+    });
+    if (!pre.ok) return pre.response;
     try {
       return c.json(
-        repo.listShadowJobs(session.id, {
-          ...(query.values.limit !== undefined
-            ? { limit: query.values.limit }
-            : {}),
+        repo.listShadowJobs(pre.ids.session, {
+          ...(pre.query.limit !== undefined ? { limit: pre.query.limit } : {}),
         }),
         200,
       );
@@ -131,60 +119,57 @@ export function registerShadowNotificationRoutes(
   });
 
   app.get("/api/sessions/:sessionId/shadow-jobs/:jobId", (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    const job = requireUuid(c, c.req.param("jobId"), "jobId");
-    if ("response" in job) {
-      return job.response;
-    }
-    if (!strictQuery(c, []).ok) {
-      return validationError(c);
-    }
+    const pre = preflightRoute(c, {
+      uuids: [
+        ["session", "sessionId"],
+        ["job", "jobId"],
+      ],
+      strictQuery: [],
+    });
+    if (!pre.ok) return pre.response;
     try {
-      return c.json(repo.getShadowJob(session.id, job.id), 200);
+      return c.json(repo.getShadowJob(pre.ids.session, pre.ids.job), 200);
     } catch (error) {
       return mapDomainError(c, error);
     }
   });
 
   app.get("/api/sessions/:sessionId/shadow-jobs/:jobId/events", (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    const job = requireUuid(c, c.req.param("jobId"), "jobId");
-    if ("response" in job) {
-      return job.response;
-    }
-    if (!strictQuery(c, []).ok) {
-      return validationError(c);
-    }
+    const pre = preflightRoute(c, {
+      uuids: [
+        ["session", "sessionId"],
+        ["job", "jobId"],
+      ],
+      strictQuery: [],
+    });
+    if (!pre.ok) return pre.response;
     try {
-      return c.json(repo.listShadowJobEvents(session.id, job.id), 200);
+      return c.json(
+        repo.listShadowJobEvents(pre.ids.session, pre.ids.job),
+        200,
+      );
     } catch (error) {
       return mapDomainError(c, error);
     }
   });
 
   app.get("/api/sessions/:sessionId/shadow-jobs/:jobId/context", (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    const job = requireUuid(c, c.req.param("jobId"), "jobId");
-    if ("response" in job) {
-      return job.response;
-    }
-    if (!strictQuery(c, []).ok) {
-      return validationError(c);
-    }
+    const pre = preflightRoute(c, {
+      uuids: [
+        ["session", "sessionId"],
+        ["job", "jobId"],
+      ],
+      strictQuery: [],
+    });
+    if (!pre.ok) return pre.response;
     try {
       // Deliberation envelope: frozen claim-time context + stored MODEL
       // decision (null until fenced completion). Read-only projection of
       // already-stored rows: no ack, no mutation, no authority conferred.
-      return c.json(repo.getShadowJobDeliberation(session.id, job.id), 200);
+      return c.json(
+        repo.getShadowJobDeliberation(pre.ids.session, pre.ids.job),
+        200,
+      );
     } catch (error) {
       return mapDomainError(c, error);
     }
@@ -283,10 +268,8 @@ export function registerShadowNotificationRoutes(
   // `beforeSeq` paging with truthful `hasMore`/`nextBefore`). Production
   // reads use the trusted server clock; `?now=` is rejected as unknown.
   app.get("/api/sessions/:sessionId/notifications", (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
+    const pre = preflightRoute(c, { uuids: [["session", "sessionId"]] });
+    if (!pre.ok) return pre.response;
     const parsed = parseQuery(
       c,
       ["beforeSeq", "limit"],
@@ -300,7 +283,7 @@ export function registerShadowNotificationRoutes(
     }
     try {
       const body = NotificationListResponseSchema.parse(
-        repo.listNotifications(session.id, {
+        repo.listNotifications(pre.ids.session, {
           limit: parsed.data.limit,
           ...(parsed.data.beforeSeq !== undefined
             ? { beforeSeq: parsed.data.beforeSeq }
@@ -317,10 +300,8 @@ export function registerShadowNotificationRoutes(
   // Forward read-after page (`seq > after` oldest-first, strict 1..100):
   // the durable counterpart of SSE replay (same SQL paging). Trusted clock.
   app.get("/api/sessions/:sessionId/notifications/forward", (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
+    const pre = preflightRoute(c, { uuids: [["session", "sessionId"]] });
+    if (!pre.ok) return pre.response;
     const parsed = parseQuery(
       c,
       ["after", "limit"],
@@ -333,7 +314,7 @@ export function registerShadowNotificationRoutes(
       return validationError(c);
     }
     try {
-      const body = repo.listNotificationsForward(session.id, {
+      const body = repo.listNotificationsForward(pre.ids.session, {
         after: parsed.data.after,
         limit: parsed.data.limit,
         now: now(),
@@ -347,15 +328,13 @@ export function registerShadowNotificationRoutes(
   // Pure-read feed cursor (per-source cursors + latest notification seq):
   // strictly a SELECT, never an ack/ingest/baseline.
   app.get("/api/sessions/:sessionId/notifications/feed/cursor", (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    if (!strictQuery(c, []).ok) {
-      return validationError(c);
-    }
+    const pre = preflightRoute(c, {
+      uuids: [["session", "sessionId"]],
+      strictQuery: [],
+    });
+    if (!pre.ok) return pre.response;
     try {
-      return c.json(repo.getLatestNotificationCursor(session.id), 200);
+      return c.json(repo.getLatestNotificationCursor(pre.ids.session), 200);
     } catch (error) {
       return mapDomainError(c, error);
     }
@@ -369,21 +348,18 @@ export function registerShadowNotificationRoutes(
   // fires BEFORE the DB close, so an open feed can never throw a
   // closed-DB error).
   app.get("/api/sessions/:sessionId/notifications/feed/stream", (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    const gated = strictQuery(c, ["after"]);
-    if (!gated.ok) {
-      return validationError(c);
-    }
+    const pre = preflightRoute(c, {
+      uuids: [["session", "sessionId"]],
+      strictQuery: ["after"],
+    });
+    if (!pre.ok) return pre.response;
     const cursor = effectiveCursor(
-      gated.values.after,
+      pre.query.after,
       c.req.header("last-event-id"),
     );
     try {
-      repo.getLatestNotificationCursor(session.id);
-      return createNotificationFeedSseResponse(repo, session.id, cursor, {
+      repo.getLatestNotificationCursor(pre.ids.session);
+      return createNotificationFeedSseResponse(repo, pre.ids.session, cursor, {
         isDraining: () => isDraining(),
       });
     } catch (error) {
@@ -396,26 +372,23 @@ export function registerShadowNotificationRoutes(
   // A companion message is written by the companion-message CLI (or an
   // internal caller); the open chat appends it live.
   app.get("/api/sessions/:sessionId/companion-messages/stream", (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    const gated = strictQuery(c, ["after"]);
-    if (!gated.ok) {
-      return validationError(c);
-    }
+    const pre = preflightRoute(c, {
+      uuids: [["session", "sessionId"]],
+      strictQuery: ["after"],
+    });
+    if (!pre.ok) return pre.response;
     const cursor = effectiveCursor(
-      gated.values.after,
+      pre.query.after,
       c.req.header("last-event-id"),
     );
     try {
       // Validate session ownership before streaming (foreign/missing 404).
-      repo.listCompanionMessagesForward(session.id, {
+      repo.listCompanionMessagesForward(pre.ids.session, {
         after: cursor,
         limit: 1,
       });
       return createPolledSseResponse(
-        (next) => pollCompanionMessageStep(repo, session.id, next),
+        (next) => pollCompanionMessageStep(repo, pre.ids.session, next),
         cursor,
         { isDraining: () => isDraining() },
       );
@@ -426,25 +399,22 @@ export function registerShadowNotificationRoutes(
 
   // Single immutable record (pure read, foreign ids 404). Trusted clock.
   app.get("/api/sessions/:sessionId/notifications/:notificationId", (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    const notification = requireUuid(
-      c,
-      c.req.param("notificationId"),
-      "notificationId",
-    );
-    if ("response" in notification) {
-      return notification.response;
-    }
+    const pre = preflightRoute(c, {
+      uuids: [
+        ["session", "sessionId"],
+        ["notification", "notificationId"],
+      ],
+    });
+    if (!pre.ok) return pre.response;
     const gated = parseQuery(c, [], NotificationReadHttpQuerySchema);
     if (!gated.ok) {
       return gated.response;
     }
     try {
       const body = NotificationViewSchema.parse(
-        repo.getNotification(session.id, notification.id, { now: now() }),
+        repo.getNotification(pre.ids.session, pre.ids.notification, {
+          now: now(),
+        }),
       );
       return c.json(body, 200);
     } catch (error) {
@@ -456,25 +426,20 @@ export function registerShadowNotificationRoutes(
   app.get(
     "/api/sessions/:sessionId/notifications/:notificationId/history",
     (c) => {
-      const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-      if ("response" in session) {
-        return session.response;
-      }
-      const notification = requireUuid(
-        c,
-        c.req.param("notificationId"),
-        "notificationId",
-      );
-      if ("response" in notification) {
-        return notification.response;
-      }
+      const pre = preflightRoute(c, {
+        uuids: [
+          ["session", "sessionId"],
+          ["notification", "notificationId"],
+        ],
+      });
+      if (!pre.ok) return pre.response;
       const gated = parseQuery(c, [], NotificationReadHttpQuerySchema);
       if (!gated.ok) {
         return gated.response;
       }
       try {
         const body = NotificationHistoryResponseSchema.parse(
-          repo.getNotificationHistory(session.id, notification.id, {
+          repo.getNotificationHistory(pre.ids.session, pre.ids.notification, {
             now: now(),
           }),
         );
@@ -495,26 +460,14 @@ export function registerShadowNotificationRoutes(
       const started = now();
       // No early draining reject: the admission gate runs after body
       // await/validation so a stored ack replay wins over 503.
-      const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-      if ("response" in session) {
-        return session.response;
-      }
-      const notification = requireUuid(
-        c,
-        c.req.param("notificationId"),
-        "notificationId",
-      );
-      if ("response" in notification) {
-        return notification.response;
-      }
-      const keyed = requireIdempotencyKey(c);
-      if ("response" in keyed) {
-        return keyed.response;
-      }
-      const parsed = await parseJsonBodyFor(c, NotificationAckRequestSchema);
-      if (!parsed.ok) {
-        return parsed.response;
-      }
+      const pre = await preflightKeyedJson(c, {
+        uuids: [
+          ["session", "sessionId"],
+          ["notification", "notificationId"],
+        ],
+        schema: NotificationAckRequestSchema,
+      });
+      if (!pre.ok) return pre.response;
       // Draining admission re-check immediately before the repository
       // call (no await between here and repo.ackNotification, so a drain
       // that begins mid-flight cannot slip a fresh ack into the store).
@@ -523,9 +476,9 @@ export function registerShadowNotificationRoutes(
       if (isDraining()) {
         const replayed = tryReplayStoredAck(
           c,
-          session.id,
-          notification.id,
-          keyed.key,
+          pre.ids.session,
+          pre.ids.notification,
+          pre.key,
         );
         if (replayed !== null) {
           return replayed;
@@ -533,13 +486,17 @@ export function registerShadowNotificationRoutes(
         return shuttingDown(c);
       }
       try {
-        const out = repo.ackNotification(session.id, notification.id, {
-          key: keyed.key,
-          now: now(),
-        });
+        const out = repo.ackNotification(
+          pre.ids.session,
+          pre.ids.notification,
+          {
+            key: pre.key,
+            now: now(),
+          },
+        );
         const body = NotificationAckReceiptSchema.parse(out.body);
         logger.info("http.notifications.ack", {
-          sessionId: session.id,
+          sessionId: pre.ids.session,
           status: out.status,
           durationMs: Math.max(now() - started, 0),
         });

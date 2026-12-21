@@ -694,6 +694,162 @@ export function parseQuery<S extends z.ZodType>(
   }
   return { ok: true, data: parsed.data };
 }
+export type RoutePreflightFailure = { ok: false; response: Response };
+
+export type UuidParamSpec<K extends string = string> = readonly [
+  key: K,
+  param: string,
+  what?: string,
+];
+
+export interface RoutePreflightOptions<K extends string> {
+  readonly uuids?: readonly UuidParamSpec<K>[];
+  readonly strictQuery?: readonly string[];
+}
+
+/** Strict query gate mapping failure to the fixed validation response. */
+export function requireStrictQuery(
+  c: Context,
+  allowed: readonly string[],
+):
+  | { ok: true; values: Record<string, string | undefined> }
+  | RoutePreflightFailure {
+  const gated = strictQuery(c, allowed);
+  if (!gated.ok) {
+    return { ok: false, response: validationError(c) };
+  }
+  return { ok: true, values: gated.values };
+}
+
+function resolveStrictQuery(
+  c: Context,
+  allowed: readonly string[] | undefined,
+):
+  | { ok: true; values: Record<string, string | undefined> }
+  | RoutePreflightFailure {
+  if (allowed === undefined) {
+    return { ok: true, values: {} };
+  }
+  return requireStrictQuery(c, allowed);
+}
+
+function resolveUuidParams<K extends string>(
+  c: Context,
+  specs: readonly UuidParamSpec<K>[] | undefined,
+): { ok: true; ids: Record<K, string> } | RoutePreflightFailure {
+  const ids = {} as Record<K, string>;
+  for (const [key, param, what] of specs ?? []) {
+    const resolved = requireUuid(c, c.req.param(param) ?? "", what ?? param);
+    if ("response" in resolved) {
+      return { ok: false, response: resolved.response };
+    }
+    ids[key] = resolved.id;
+  }
+  return { ok: true, ids };
+}
+
+/** Ordered path UUID + strict query preflight for read/plain routes. */
+export function preflightRoute<const K extends string = never>(
+  c: Context,
+  options: RoutePreflightOptions<K>,
+):
+  | {
+      ok: true;
+      ids: Record<K, string>;
+      query: Record<string, string | undefined>;
+    }
+  | RoutePreflightFailure {
+  const ids = resolveUuidParams(c, options.uuids);
+  if (!ids.ok) return ids;
+  const query = resolveStrictQuery(c, options.strictQuery);
+  if (!query.ok) return query;
+  return { ok: true, ids: ids.ids, query: query.values };
+}
+
+/** Ordered UUID + Idempotency-Key + strict query preflight for mutations. */
+export function preflightKeyed<const K extends string = never>(
+  c: Context,
+  options: RoutePreflightOptions<K>,
+):
+  | {
+      ok: true;
+      ids: Record<K, string>;
+      query: Record<string, string | undefined>;
+      key: string;
+    }
+  | RoutePreflightFailure {
+  const ids = resolveUuidParams(c, options.uuids);
+  if (!ids.ok) return ids;
+  const keyed = requireIdempotencyKey(c);
+  if ("response" in keyed) {
+    return { ok: false, response: keyed.response };
+  }
+  const query = resolveStrictQuery(c, options.strictQuery);
+  if (!query.ok) return query;
+  return { ok: true, ids: ids.ids, query: query.values, key: keyed.key };
+}
+
+/** Keyed preflight followed by the route's Zod body parse. */
+export async function preflightKeyedJson<
+  S extends z.ZodType,
+  const K extends string = never,
+>(
+  c: Context,
+  options: RoutePreflightOptions<K> & { readonly schema: S },
+): Promise<
+  | {
+      ok: true;
+      ids: Record<K, string>;
+      query: Record<string, string | undefined>;
+      key: string;
+      data: z.output<S>;
+      bytes: number;
+    }
+  | RoutePreflightFailure
+> {
+  const pre = preflightKeyed(c, options);
+  if (!pre.ok) return pre;
+  const parsed = await parseJsonBodyFor(c, options.schema);
+  if (!parsed.ok) return { ok: false, response: parsed.response };
+  return { ...pre, data: parsed.data, bytes: parsed.bytes };
+}
+
+/** Keyed preflight followed by the raw bounded JSON body read. */
+export async function preflightKeyedRaw<const K extends string = never>(
+  c: Context,
+  options: RoutePreflightOptions<K>,
+): Promise<
+  | {
+      ok: true;
+      ids: Record<K, string>;
+      query: Record<string, string | undefined>;
+      key: string;
+      value: unknown;
+      bytes: number;
+    }
+  | RoutePreflightFailure
+> {
+  const pre = preflightKeyed(c, options);
+  if (!pre.ok) return pre;
+  const raw = await readJsonBody(c);
+  if (!raw.ok) {
+    return { ok: false, response: validationError(c) };
+  }
+  return { ...pre, value: raw.value, bytes: raw.bytes };
+}
+
+/** Bounded raw JSON body read mapping failure to the fixed 400. */
+export async function readJsonBodyForRoute(
+  c: Context,
+): Promise<
+  { ok: true; value: unknown; bytes: number } | RoutePreflightFailure
+> {
+  const raw = await readJsonBody(c);
+  if (!raw.ok) {
+    return { ok: false, response: validationError(c) };
+  }
+  return raw;
+}
 
 /** Fixed domain-error to HTTP mapping (§12.3). No raw errors leak. */
 export function mapDomainError(c: Context, error: unknown): Response {

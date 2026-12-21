@@ -6,11 +6,10 @@ import {
   apiError,
   isEmptyBody,
   mapDomainError,
-  readJsonBody,
-  requireIdempotencyKey,
-  requireUuid,
+  preflightKeyed,
+  preflightRoute,
+  readJsonBodyForRoute,
   shuttingDown,
-  strictQuery,
   validationError,
 } from "./http_helpers.js";
 import type { AppRouteContext } from "./routes_context.js";
@@ -53,10 +52,11 @@ export function registerAutodispatchRoutes(
   /* ------------------------------------------------------------------ */
 
   app.get("/api/sessions/:sessionId/autodispatch", (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) return session.response;
-    const gated = strictQuery(c, ["limit"]);
-    if (!gated.ok) return validationError(c);
+    const pre = preflightRoute(c, {
+      uuids: [["session", "sessionId"]],
+      strictQuery: ["limit"],
+    });
+    if (!pre.ok) return pre.response;
     const ad = autodispatchOf(config);
     if (ad === null) {
       return apiError(c, 404, "not_found", "resource not found");
@@ -72,9 +72,9 @@ export function registerAutodispatchRoutes(
           writeScopes: ad.config.writeScopes,
           caps: ad.config.caps,
           dependencyReady: ad.config.dependencyRoot !== null,
-          policies: repo.listAutodispatchPolicies(session.id, 100),
-          plans: repo.listAutodispatchPlans(session.id, 50),
-          executions: repo.listAutodispatchExecutions(session.id, 50),
+          policies: repo.listAutodispatchPolicies(pre.ids.session, 100),
+          plans: repo.listAutodispatchPlans(pre.ids.session, 50),
+          executions: repo.listAutodispatchExecutions(pre.ids.session, 50),
         },
         200,
       );
@@ -84,15 +84,17 @@ export function registerAutodispatchRoutes(
   });
 
   app.get("/api/sessions/:sessionId/autodispatch/policies", (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) return session.response;
-    if (!strictQuery(c, ["limit"]).ok) return validationError(c);
+    const pre = preflightRoute(c, {
+      uuids: [["session", "sessionId"]],
+      strictQuery: ["limit"],
+    });
+    if (!pre.ok) return pre.response;
     if (autodispatchOf(config) === null) {
       return apiError(c, 404, "not_found", "resource not found");
     }
     try {
       return c.json(
-        { items: repo.listAutodispatchPolicies(session.id, 100) },
+        { items: repo.listAutodispatchPolicies(pre.ids.session, 100) },
         200,
       );
     } catch (error) {
@@ -104,17 +106,17 @@ export function registerAutodispatchRoutes(
   // same-origin API. Paths/checks/profile/bridge come from operator config;
   // the body can only narrow operations/caps, never widen them.
   app.post("/api/sessions/:sessionId/autodispatch/policies", async (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) return session.response;
-    const keyed = requireIdempotencyKey(c);
-    if ("response" in keyed) return keyed.response;
-    if (!strictQuery(c, []).ok) return validationError(c);
+    const pre = preflightKeyed(c, {
+      uuids: [["session", "sessionId"]],
+      strictQuery: [],
+    });
+    if (!pre.ok) return pre.response;
     const ad = autodispatchOf(config);
     if (ad === null) {
       return apiError(c, 404, "not_found", "resource not found");
     }
-    const raw = await readJsonBody(c);
-    if (!raw.ok) return validationError(c);
+    const raw = await readJsonBodyForRoute(c);
+    if (!raw.ok) return raw.response;
     const body = raw.value;
     if (typeof body !== "object" || body === null || Array.isArray(body)) {
       return validationError(c);
@@ -156,7 +158,7 @@ export function registerAutodispatchRoutes(
     if (isDraining()) return shuttingDown(c);
     try {
       const policy = repo.createAutodispatchPolicy(
-        session.id,
+        pre.ids.session,
         {
           workspaceAlias: ad.config.workspaceAlias,
           operations: operations as ("investigate" | "implement")[],
@@ -170,7 +172,7 @@ export function registerAutodispatchRoutes(
               : String(b.expiresAt),
         },
         {
-          key: keyed.key,
+          key: pre.key,
           now: now(),
           limits: ad.limits,
           parent: {
@@ -182,7 +184,7 @@ export function registerAutodispatchRoutes(
         },
       );
       logger.info("http.autodispatch.policy", {
-        sessionId: session.id,
+        sessionId: pre.ids.session,
         status: 201,
       });
       return c.json(policy, 201);
@@ -192,16 +194,22 @@ export function registerAutodispatchRoutes(
   });
 
   app.get("/api/sessions/:sessionId/autodispatch/policies/:policyId", (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) return session.response;
-    const policyId = requireUuid(c, c.req.param("policyId"), "policyId");
-    if ("response" in policyId) return policyId.response;
-    if (!strictQuery(c, []).ok) return validationError(c);
+    const pre = preflightRoute(c, {
+      uuids: [
+        ["session", "sessionId"],
+        ["policy", "policyId"],
+      ],
+      strictQuery: [],
+    });
+    if (!pre.ok) return pre.response;
     if (autodispatchOf(config) === null) {
       return apiError(c, 404, "not_found", "resource not found");
     }
     try {
-      return c.json(repo.readAutodispatchPolicy(session.id, policyId.id), 200);
+      return c.json(
+        repo.readAutodispatchPolicy(pre.ids.session, pre.ids.policy),
+        200,
+      );
     } catch (error) {
       return mapDomainError(c, error);
     }
@@ -210,13 +218,16 @@ export function registerAutodispatchRoutes(
   app.post(
     "/api/sessions/:sessionId/autodispatch/policies/:policyId/revoke",
     async (c) => {
-      const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-      if ("response" in session) return session.response;
-      const policyId = requireUuid(c, c.req.param("policyId"), "policyId");
-      if ("response" in policyId) return policyId.response;
-      if (!strictQuery(c, []).ok) return validationError(c);
-      const raw = await readJsonBody(c);
-      if (!raw.ok) return validationError(c);
+      const pre = preflightRoute(c, {
+        uuids: [
+          ["session", "sessionId"],
+          ["policy", "policyId"],
+        ],
+        strictQuery: [],
+      });
+      if (!pre.ok) return pre.response;
+      const raw = await readJsonBodyForRoute(c);
+      if (!raw.ok) return raw.response;
       if (
         typeof raw.value !== "object" ||
         raw.value === null ||
@@ -231,7 +242,7 @@ export function registerAutodispatchRoutes(
       if (isDraining()) return shuttingDown(c);
       try {
         return c.json(
-          repo.revokeAutodispatchPolicy(session.id, policyId.id, {
+          repo.revokeAutodispatchPolicy(pre.ids.session, pre.ids.policy, {
             now: now(),
             reason: "human-revoke",
           }),
@@ -244,9 +255,11 @@ export function registerAutodispatchRoutes(
   );
 
   app.post("/api/sessions/:sessionId/autodispatch/stop", async (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) return session.response;
-    if (!strictQuery(c, []).ok) return validationError(c);
+    const pre = preflightRoute(c, {
+      uuids: [["session", "sessionId"]],
+      strictQuery: [],
+    });
+    if (!pre.ok) return pre.response;
     const ad = autodispatchOf(config);
     if (ad === null) {
       return apiError(c, 404, "not_found", "resource not found");
@@ -254,10 +267,10 @@ export function registerAutodispatchRoutes(
     if (isDraining()) return shuttingDown(c);
     try {
       const active = repo
-        .listAutodispatchPolicies(session.id, 100)
+        .listAutodispatchPolicies(pre.ids.session, 100)
         .filter((policy) => policy.status === "active");
       for (const policy of active) {
-        repo.revokeAutodispatchPolicy(session.id, policy.id, {
+        repo.revokeAutodispatchPolicy(pre.ids.session, policy.id, {
           now: now(),
           reason: "human-stop",
         });
@@ -276,14 +289,16 @@ export function registerAutodispatchRoutes(
   });
 
   app.post("/api/sessions/:sessionId/autodispatch/plans", async (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) return session.response;
-    if (!strictQuery(c, []).ok) return validationError(c);
+    const pre = preflightRoute(c, {
+      uuids: [["session", "sessionId"]],
+      strictQuery: [],
+    });
+    if (!pre.ok) return pre.response;
     if (autodispatchOf(config) === null) {
       return apiError(c, 404, "not_found", "resource not found");
     }
-    const raw = await readJsonBody(c);
-    if (!raw.ok) return validationError(c);
+    const raw = await readJsonBodyForRoute(c);
+    if (!raw.ok) return raw.response;
     const body = raw.value as Record<string, unknown>;
     if (
       typeof body !== "object" ||
@@ -301,7 +316,7 @@ export function registerAutodispatchRoutes(
     if (isDraining()) return shuttingDown(c);
     try {
       const out = repo.createAutodispatchPlan(
-        session.id,
+        pre.ids.session,
         {
           policyId: body.policyId,
           operation: body.operation,
@@ -320,30 +335,41 @@ export function registerAutodispatchRoutes(
   });
 
   app.get("/api/sessions/:sessionId/autodispatch/plans", (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) return session.response;
-    if (!strictQuery(c, ["limit"]).ok) return validationError(c);
+    const pre = preflightRoute(c, {
+      uuids: [["session", "sessionId"]],
+      strictQuery: ["limit"],
+    });
+    if (!pre.ok) return pre.response;
     if (autodispatchOf(config) === null) {
       return apiError(c, 404, "not_found", "resource not found");
     }
     try {
-      return c.json({ items: repo.listAutodispatchPlans(session.id, 50) }, 200);
+      return c.json(
+        { items: repo.listAutodispatchPlans(pre.ids.session, 50) },
+        200,
+      );
     } catch (error) {
       return mapDomainError(c, error);
     }
   });
 
   app.get("/api/sessions/:sessionId/autodispatch/plans/:planId", (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) return session.response;
-    const planId = requireUuid(c, c.req.param("planId"), "planId");
-    if ("response" in planId) return planId.response;
-    if (!strictQuery(c, []).ok) return validationError(c);
+    const pre = preflightRoute(c, {
+      uuids: [
+        ["session", "sessionId"],
+        ["plan", "planId"],
+      ],
+      strictQuery: [],
+    });
+    if (!pre.ok) return pre.response;
     if (autodispatchOf(config) === null) {
       return apiError(c, 404, "not_found", "resource not found");
     }
     try {
-      return c.json(repo.readAutodispatchPlan(session.id, planId.id), 200);
+      return c.json(
+        repo.readAutodispatchPlan(pre.ids.session, pre.ids.plan),
+        200,
+      );
     } catch (error) {
       return mapDomainError(c, error);
     }
@@ -354,15 +380,17 @@ export function registerAutodispatchRoutes(
   // grant. Automatic authorization is service-internal only. Manual trial
   // staging/approval keep their separate human APIs.
   app.get("/api/sessions/:sessionId/autodispatch/executions", (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) return session.response;
-    if (!strictQuery(c, ["limit"]).ok) return validationError(c);
+    const pre = preflightRoute(c, {
+      uuids: [["session", "sessionId"]],
+      strictQuery: ["limit"],
+    });
+    if (!pre.ok) return pre.response;
     if (autodispatchOf(config) === null) {
       return apiError(c, 404, "not_found", "resource not found");
     }
     try {
       return c.json(
-        { items: repo.listAutodispatchExecutions(session.id, 50) },
+        { items: repo.listAutodispatchExecutions(pre.ids.session, 50) },
         200,
       );
     } catch (error) {
@@ -373,21 +401,20 @@ export function registerAutodispatchRoutes(
   app.get(
     "/api/sessions/:sessionId/autodispatch/executions/:executionId",
     (c) => {
-      const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-      if ("response" in session) return session.response;
-      const executionId = requireUuid(
-        c,
-        c.req.param("executionId"),
-        "executionId",
-      );
-      if ("response" in executionId) return executionId.response;
-      if (!strictQuery(c, []).ok) return validationError(c);
+      const pre = preflightRoute(c, {
+        uuids: [
+          ["session", "sessionId"],
+          ["execution", "executionId"],
+        ],
+        strictQuery: [],
+      });
+      if (!pre.ok) return pre.response;
       if (autodispatchOf(config) === null) {
         return apiError(c, 404, "not_found", "resource not found");
       }
       try {
         return c.json(
-          repo.readAutodispatchExecution(session.id, executionId.id),
+          repo.readAutodispatchExecution(pre.ids.session, pre.ids.execution),
           200,
         );
       } catch (error) {

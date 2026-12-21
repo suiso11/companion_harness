@@ -12,11 +12,11 @@ import {
   apiError,
   isEmptyBody,
   mapDomainError,
-  parseJsonBodyFor,
   parseQuery,
-  readJsonBody,
-  requireIdempotencyKey,
-  requireUuid,
+  preflightKeyedJson,
+  preflightKeyedRaw,
+  preflightRoute,
+  readJsonBodyForRoute,
   shuttingDown,
   strictQuery,
   validationError,
@@ -87,13 +87,11 @@ export function registerTrialRoutes(app: Hono, ctx: AppRouteContext): void {
   // (alias, mandatory checks, resource ceilings, operations + derived
   // read-only mode) so no body field can ever override them.
   app.get("/api/sessions/:sessionId/trial-profile", (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    if (!strictQuery(c, []).ok) {
-      return validationError(c);
-    }
+    const pre = preflightRoute(c, {
+      uuids: [["session", "sessionId"]],
+      strictQuery: [],
+    });
+    if (!pre.ok) return pre.response;
     const frozen = trialProfileOf(config);
     if (frozen === null) {
       return trialsDisabled(c, false);
@@ -144,21 +142,12 @@ export function registerTrialRoutes(app: Hono, ctx: AppRouteContext): void {
   // profile/alias override is possible).
   app.post("/api/sessions/:sessionId/trials", async (c) => {
     const started = now();
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    const keyed = requireIdempotencyKey(c);
-    if ("response" in keyed) {
-      return keyed.response;
-    }
-    if (!strictQuery(c, []).ok) {
-      return validationError(c);
-    }
-    const parsedBody = await parseJsonBodyFor(c, TrialStageRequestSchema);
-    if (!parsedBody.ok) {
-      return parsedBody.response;
-    }
+    const pre = await preflightKeyedJson(c, {
+      uuids: [["session", "sessionId"]],
+      strictQuery: [],
+      schema: TrialStageRequestSchema,
+    });
+    if (!pre.ok) return pre.response;
     const frozen = trialProfileOf(config);
     if (frozen === null) {
       return trialsDisabled(c, true);
@@ -167,18 +156,18 @@ export function registerTrialRoutes(app: Hono, ctx: AppRouteContext): void {
       return shuttingDown(c);
     }
     try {
-      const out = repo.stageTrial(session.id, parsedBody.data, {
-        key: keyed.key,
+      const out = repo.stageTrial(pre.ids.session, pre.data, {
+        key: pre.key,
         now: now(),
         profile: frozen.profile,
         workspaceAlias: frozen.workspaceAlias,
       });
       const body = TrialProposalViewSchema.parse(out.body);
       logger.info("http.trials.stage", {
-        sessionId: session.id,
+        sessionId: pre.ids.session,
         proposalId: body.id,
         status: out.status,
-        bytes: parsedBody.bytes,
+        bytes: pre.bytes,
         durationMs: Math.max(now() - started, 0),
       });
       return c.json(body, out.status as 201);
@@ -192,28 +181,17 @@ export function registerTrialRoutes(app: Hono, ctx: AppRouteContext): void {
   // kernel (drift is a 409 re-stage).
   app.post("/api/sessions/:sessionId/trials/:proposalId/approve", async (c) => {
     const started = now();
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    const proposal = requireUuid(c, c.req.param("proposalId"), "proposalId");
-    if ("response" in proposal) {
-      return proposal.response;
-    }
-    const keyed = requireIdempotencyKey(c);
-    if ("response" in keyed) {
-      return keyed.response;
-    }
-    if (!strictQuery(c, []).ok) {
-      return validationError(c);
-    }
-    const raw = await readJsonBody(c);
-    if (!raw.ok) {
-      return validationError(c);
-    }
+    const pre = await preflightKeyedRaw(c, {
+      uuids: [
+        ["session", "sessionId"],
+        ["proposal", "proposalId"],
+      ],
+      strictQuery: [],
+    });
+    if (!pre.ok) return pre.response;
     // Strict body: `{}` (keep the staged mode) or `{allowWrite:true}` (the
     // human lets a staged read-only trial edit its frozen paths).
-    const approveBody = parseApproveBody(raw.value);
+    const approveBody = parseApproveBody(pre.value);
     if (approveBody === null) {
       return validationError(c);
     }
@@ -225,16 +203,16 @@ export function registerTrialRoutes(app: Hono, ctx: AppRouteContext): void {
       return shuttingDown(c);
     }
     try {
-      const out = repo.approveTrial(session.id, proposal.id, {
-        key: keyed.key,
+      const out = repo.approveTrial(pre.ids.session, pre.ids.proposal, {
+        key: pre.key,
         now: now(),
         profile: frozen.profile,
         workspaceAlias: frozen.workspaceAlias,
         ...(approveBody.allowWrite ? { allowWrite: true } : {}),
       });
       logger.info("http.trials.approve", {
-        sessionId: session.id,
-        proposalId: proposal.id,
+        sessionId: pre.ids.session,
+        proposalId: pre.ids.proposal,
         status: out.status,
         allowWrite: approveBody.allowWrite,
         durationMs: Math.max(now() - started, 0),
@@ -247,10 +225,8 @@ export function registerTrialRoutes(app: Hono, ctx: AppRouteContext): void {
 
   // List proposals for a session (pure read, never expires/mutates).
   app.get("/api/sessions/:sessionId/trials", (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
+    const pre = preflightRoute(c, { uuids: [["session", "sessionId"]] });
+    if (!pre.ok) return pre.response;
     const parsed = parseQuery(c, ["limit"], AutonomyListQuerySchema);
     if (!parsed.ok) {
       return parsed.response;
@@ -259,15 +235,20 @@ export function registerTrialRoutes(app: Hono, ctx: AppRouteContext): void {
       return trialsDisabled(c, false);
     }
     try {
-      const body = repo.listTrials(session.id, { limit: parsed.data.limit });
+      const body = repo.listTrials(pre.ids.session, {
+        limit: parsed.data.limit,
+      });
       const items = body.items.map((item) => {
         const report = repo.readTrialWorkerReportByProposal(
-          session.id,
+          pre.ids.session,
           item.id,
         );
         return {
           ...item,
-          outcome: repo.readTrialWorkerOutcomeByProposal(session.id, item.id),
+          outcome: repo.readTrialWorkerOutcomeByProposal(
+            pre.ids.session,
+            item.id,
+          ),
           // One-line chat card summary only (the bounded matrix stays on GET).
           reportSummary: report === null ? null : report.summary,
         };
@@ -282,35 +263,35 @@ export function registerTrialRoutes(app: Hono, ctx: AppRouteContext): void {
   // Carries the grant outcome alongside (null until granted) so the UI
   // trial section renders consumed/interrupted/revoked + authorized.
   app.get("/api/sessions/:sessionId/trials/:proposalId", (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    const proposal = requireUuid(c, c.req.param("proposalId"), "proposalId");
-    if ("response" in proposal) {
-      return proposal.response;
-    }
-    if (!strictQuery(c, []).ok) {
-      return validationError(c);
-    }
+    const pre = preflightRoute(c, {
+      uuids: [
+        ["session", "sessionId"],
+        ["proposal", "proposalId"],
+      ],
+      strictQuery: [],
+    });
+    if (!pre.ok) return pre.response;
     if (trialProfileOf(config) === null) {
       return trialsDisabled(c, false);
     }
     try {
       // Read by id directly: paging the list would 404 proposals that fall
       // outside the default list limit (pure read, never expires/mutates).
-      const found = repo.readTrial(session.id, proposal.id);
+      const found = repo.readTrial(pre.ids.session, pre.ids.proposal);
       const outcome = repo.readTrialWorkerOutcomeByProposal(
-        session.id,
-        proposal.id,
+        pre.ids.session,
+        pre.ids.proposal,
       );
       // Bounded sealed-trial report (null until the bridge result landed).
       // Guest text is presentation-only; checks/artifact are host-checked.
       const report = repo.readTrialWorkerReportByProposal(
-        session.id,
-        proposal.id,
+        pre.ids.session,
+        pre.ids.proposal,
       );
-      const adoption = repo.readTrialAdoption(session.id, proposal.id);
+      const adoption = repo.readTrialAdoption(
+        pre.ids.session,
+        pre.ids.proposal,
+      );
       return c.json({ ...found, outcome, report, adoption }, 200);
     } catch (error) {
       return mapDomainError(c, error);
@@ -320,17 +301,14 @@ export function registerTrialRoutes(app: Hono, ctx: AppRouteContext): void {
   // Read-only review of the retained candidate. Same ownership/auth/host
   // checks as the trial detail GET; 404 when no host-checked artifact exists.
   app.get("/api/sessions/:sessionId/trials/:proposalId/candidate", (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    const proposal = requireUuid(c, c.req.param("proposalId"), "proposalId");
-    if ("response" in proposal) {
-      return proposal.response;
-    }
-    if (!strictQuery(c, []).ok) {
-      return validationError(c);
-    }
+    const pre = preflightRoute(c, {
+      uuids: [
+        ["session", "sessionId"],
+        ["proposal", "proposalId"],
+      ],
+      strictQuery: [],
+    });
+    if (!pre.ok) return pre.response;
     if (trialProfileOf(config) === null) {
       return trialsDisabled(c, false);
     }
@@ -339,10 +317,10 @@ export function registerTrialRoutes(app: Hono, ctx: AppRouteContext): void {
       return trialsDisabled(c, false);
     }
     try {
-      const found = repo.readTrial(session.id, proposal.id);
+      const found = repo.readTrial(pre.ids.session, pre.ids.proposal);
       const report = repo.readTrialWorkerReportByProposal(
-        session.id,
-        proposal.id,
+        pre.ids.session,
+        pre.ids.proposal,
       );
       if (report === null || report.artifact === null) {
         return c.json(
@@ -356,8 +334,8 @@ export function registerTrialRoutes(app: Hono, ctx: AppRouteContext): void {
         );
       }
       const executionId = repo.readTrialExecutionIdByProposal(
-        session.id,
-        proposal.id,
+        pre.ids.session,
+        pre.ids.proposal,
       );
       if (executionId === null) {
         return c.json(
@@ -375,7 +353,7 @@ export function registerTrialRoutes(app: Hono, ctx: AppRouteContext): void {
             (entry): entry is string => typeof entry === "string",
           )
         : [];
-      const roots = repo.readTrialCandidateRoots(session.id, executionId);
+      const roots = repo.readTrialCandidateRoots(pre.ids.session, executionId);
       const view = loadTrialCandidate({
         executionId,
         trial,
@@ -408,16 +386,15 @@ export function registerTrialRoutes(app: Hono, ctx: AppRouteContext): void {
   // Nothing here runs on a timer, and the base branch is never pushed.
   app.post("/api/sessions/:sessionId/trials/:proposalId/adopt", async (c) => {
     const started = now();
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) return session.response;
-    const proposal = requireUuid(c, c.req.param("proposalId"), "proposalId");
-    if ("response" in proposal) return proposal.response;
-    const keyed = requireIdempotencyKey(c);
-    if ("response" in keyed) return keyed.response;
-    if (!strictQuery(c, []).ok) return validationError(c);
-    const raw = await readJsonBody(c);
-    if (!raw.ok) return validationError(c);
-    const body = raw.value as Record<string, unknown> | null;
+    const pre = await preflightKeyedRaw(c, {
+      uuids: [
+        ["session", "sessionId"],
+        ["proposal", "proposalId"],
+      ],
+      strictQuery: [],
+    });
+    if (!pre.ok) return pre.response;
+    const body = pre.value as Record<string, unknown> | null;
     if (
       typeof body !== "object" ||
       body === null ||
@@ -460,14 +437,14 @@ export function registerTrialRoutes(app: Hono, ctx: AppRouteContext): void {
       );
     const endAdoption = controls.beginTrialAdoption();
     try {
-      const found = repo.readTrial(session.id, proposal.id);
+      const found = repo.readTrial(pre.ids.session, pre.ids.proposal);
       const report = repo.readTrialWorkerReportByProposal(
-        session.id,
-        proposal.id,
+        pre.ids.session,
+        pre.ids.proposal,
       );
       const outcome = repo.readTrialWorkerOutcomeByProposal(
-        session.id,
-        proposal.id,
+        pre.ids.session,
+        pre.ids.proposal,
       );
       if (
         report === null ||
@@ -484,7 +461,7 @@ export function registerTrialRoutes(app: Hono, ctx: AppRouteContext): void {
       // Replay a durable terminal adoption BEFORE requiring the retained
       // candidate files: retention may already have pruned them, but the
       // stored branch/PR result must stay replayable.
-      const durable = repo.readTrialAdoption(session.id, proposal.id);
+      const durable = repo.readTrialAdoption(pre.ids.session, pre.ids.proposal);
       const upgradeFromLocal =
         durable !== null &&
         durable.status === "done" &&
@@ -494,8 +471,8 @@ export function registerTrialRoutes(app: Hono, ctx: AppRouteContext): void {
         return c.json(durable, 200);
       }
       const executionId = repo.readTrialExecutionIdByProposal(
-        session.id,
-        proposal.id,
+        pre.ids.session,
+        pre.ids.proposal,
       );
       if (executionId === null) return adoptionError("not_verified");
       const literalPatchPaths = Array.isArray(found.literalPatchPaths)
@@ -503,7 +480,7 @@ export function registerTrialRoutes(app: Hono, ctx: AppRouteContext): void {
             (entry): entry is string => typeof entry === "string",
           )
         : [];
-      const roots = repo.readTrialCandidateRoots(session.id, executionId);
+      const roots = repo.readTrialCandidateRoots(pre.ids.session, executionId);
       let files: Awaited<ReturnType<typeof loadTrialAdoptionFiles>>["files"];
       try {
         files = loadTrialAdoptionFiles({
@@ -545,14 +522,14 @@ export function registerTrialRoutes(app: Hono, ctx: AppRouteContext): void {
       );
       if (oversightTouches.length > 0) {
         logger.warn("http.trials.adopt_oversight", {
-          sessionId: session.id,
-          proposalId: proposal.id,
+          sessionId: pre.ids.session,
+          proposalId: pre.ids.proposal,
           count: oversightTouches.length,
         });
       }
       const claim = repo.beginTrialAdoption(
-        session.id,
-        proposal.id,
+        pre.ids.session,
+        pre.ids.proposal,
         executionId,
         report.artifact.sha256,
         now(),
@@ -578,11 +555,11 @@ export function registerTrialRoutes(app: Hono, ctx: AppRouteContext): void {
           baseSha: claim.baseSha,
           push: !localOnly,
           onBaseSha: (baseSha) => {
-            repo.recordTrialAdoptionBaseSha(proposal.id, baseSha, now());
+            repo.recordTrialAdoptionBaseSha(pre.ids.proposal, baseSha, now());
           },
         });
         const saved = repo.finishTrialAdoption(
-          proposal.id,
+          pre.ids.proposal,
           {
             status: "done",
             branch: result.branch,
@@ -601,19 +578,19 @@ export function registerTrialRoutes(app: Hono, ctx: AppRouteContext): void {
               ? `（注意: チェック/テストを変更しています ${oversightTouches.length} 件。別途レビューが必要）`
               : "";
           repo.postCompanionMessage(
-            session.id,
+            pre.ids.session,
             `worker の成果を PR にした。${result.prUrl}（${result.branch}）${warning}`,
             { timeZone: config.timeZone },
           );
         } catch {
           logger.warn("http.trials.adopt_message_failed", {
-            sessionId: session.id,
-            proposalId: proposal.id,
+            sessionId: pre.ids.session,
+            proposalId: pre.ids.proposal,
           });
         }
         logger.info("http.trials.adopt", {
-          sessionId: session.id,
-          proposalId: proposal.id,
+          sessionId: pre.ids.session,
+          proposalId: pre.ids.proposal,
           status: "done",
           durationMs: Math.max(now() - started, 0),
         });
@@ -622,7 +599,7 @@ export function registerTrialRoutes(app: Hono, ctx: AppRouteContext): void {
         const code: TrialAdoptionErrorCode =
           error instanceof TrialAdoptionError ? error.code : "git_failed";
         const saved = repo.finishTrialAdoption(
-          proposal.id,
+          pre.ids.proposal,
           {
             status: "failed",
             branch: null,
@@ -633,8 +610,8 @@ export function registerTrialRoutes(app: Hono, ctx: AppRouteContext): void {
           now(),
         );
         logger.info("http.trials.adopt", {
-          sessionId: session.id,
-          proposalId: proposal.id,
+          sessionId: pre.ids.session,
+          proposalId: pre.ids.proposal,
           status: "failed",
           reason: code,
           durationMs: Math.max(now() - started, 0),
@@ -664,23 +641,26 @@ export function registerTrialRoutes(app: Hono, ctx: AppRouteContext): void {
   // read. The summary is fixed vocabulary (bridge-exit code or fixed
   // fence/invalid reasons), never free text.
   app.get("/api/sessions/:sessionId/trial-grants/:executionId", (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    const execution = requireUuid(c, c.req.param("executionId"), "executionId");
-    if ("response" in execution) {
-      return execution.response;
-    }
-    if (!strictQuery(c, []).ok) {
-      return validationError(c);
-    }
+    const pre = preflightRoute(c, {
+      uuids: [
+        ["session", "sessionId"],
+        ["execution", "executionId"],
+      ],
+      strictQuery: [],
+    });
+    if (!pre.ok) return pre.response;
     if (trialProfileOf(config) === null) {
       return trialsDisabled(c, false);
     }
     try {
-      const body = repo.readTrialLaunchIntent(session.id, execution.id);
-      const outcome = repo.readTrialWorkerOutcome(session.id, execution.id);
+      const body = repo.readTrialLaunchIntent(
+        pre.ids.session,
+        pre.ids.execution,
+      );
+      const outcome = repo.readTrialWorkerOutcome(
+        pre.ids.session,
+        pre.ids.execution,
+      );
       return c.json({ ...body, outcome }, 200);
     } catch (error) {
       return mapDomainError(c, error);
@@ -696,24 +676,21 @@ export function registerTrialRoutes(app: Hono, ctx: AppRouteContext): void {
   // draining gate: expiring creates no Run and no queued work.
   app.post("/api/sessions/:sessionId/trials/:proposalId/expire", async (c) => {
     const started = now();
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    const proposal = requireUuid(c, c.req.param("proposalId"), "proposalId");
-    if ("response" in proposal) {
-      return proposal.response;
-    }
+    const pre = preflightRoute(c, {
+      uuids: [
+        ["session", "sessionId"],
+        ["proposal", "proposalId"],
+      ],
+    });
+    if (!pre.ok) return pre.response;
     if (c.req.header("idempotency-key") !== undefined) {
       return validationError(c, "idempotency-key is not used for expire");
     }
     if (!strictQuery(c, []).ok) {
       return validationError(c);
     }
-    const raw = await readJsonBody(c);
-    if (!raw.ok) {
-      return validationError(c);
-    }
+    const raw = await readJsonBodyForRoute(c);
+    if (!raw.ok) return raw.response;
     if (!isEmptyBody(raw.value)) {
       return validationError(c);
     }
@@ -721,14 +698,14 @@ export function registerTrialRoutes(app: Hono, ctx: AppRouteContext): void {
       return trialsDisabled(c, true);
     }
     try {
-      repo.expireTrial(session.id, proposal.id, now());
+      repo.expireTrial(pre.ids.session, pre.ids.proposal, now());
       // Read by id directly: paging the list would 404 proposals that fall
       // outside the default list limit even though expire succeeded.
-      const found = repo.readTrial(session.id, proposal.id);
+      const found = repo.readTrial(pre.ids.session, pre.ids.proposal);
       const body = TrialProposalViewSchema.parse(found);
       logger.info("http.trials.expire", {
-        sessionId: session.id,
-        proposalId: proposal.id,
+        sessionId: pre.ids.session,
+        proposalId: pre.ids.proposal,
         status: body.status,
         durationMs: Math.max(now() - started, 0),
       });

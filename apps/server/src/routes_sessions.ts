@@ -43,11 +43,10 @@ import {
   mapDomainError,
   parseJsonBodyFor,
   parseQuery,
-  readJsonBody,
-  requireIdempotencyKey,
-  requireUuid,
+  preflightKeyedJson,
+  preflightRoute,
+  readJsonBodyForRoute,
   shuttingDown,
-  strictQuery,
   tryReplayStored,
   validationError,
 } from "./http_helpers.js";
@@ -217,14 +216,10 @@ export function registerSessionsRoutes(app: Hono, ctx: AppRouteContext): void {
   // Chat-page heartbeat: the spontaneous service targets the session the
   // user is actually looking at when this is fresh. In-memory only.
   app.post("/api/sessions/:sessionId/presence", async (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    const raw = await readJsonBody(c);
-    if (!raw.ok) {
-      return validationError(c);
-    }
+    const pre = preflightRoute(c, { uuids: [["session", "sessionId"]] });
+    if (!pre.ok) return pre.response;
+    const raw = await readJsonBodyForRoute(c);
+    if (!raw.ok) return raw.response;
     const body: unknown = raw.value;
     if (
       typeof body !== "object" ||
@@ -234,22 +229,18 @@ export function registerSessionsRoutes(app: Hono, ctx: AppRouteContext): void {
     ) {
       return validationError(c);
     }
-    sessionPresence?.touch(session.id, now());
+    sessionPresence?.touch(pre.ids.session, now());
     return c.json({ ok: true }, 200);
   });
 
   app.post("/api/sessions", async (c) => {
     const started = now();
-    const keyed = requireIdempotencyKey(c);
-    if ("response" in keyed) {
-      return keyed.response;
-    }
-    const parsed = await parseJsonBodyFor(c, CreateSessionRequestSchema);
-    if (!parsed.ok) {
-      return parsed.response;
-    }
+    const pre = await preflightKeyedJson(c, {
+      schema: CreateSessionRequestSchema,
+    });
+    if (!pre.ok) return pre.response;
     try {
-      const out = repo.createSession({ key: keyed.key, now: now() });
+      const out = repo.createSession({ key: pre.key, now: now() });
       const body = CreateSessionResponseSchema.parse(out.body);
       logger.info("http.sessions.create", {
         status: out.status,
@@ -267,18 +258,11 @@ export function registerSessionsRoutes(app: Hono, ctx: AppRouteContext): void {
     const started = now();
     // No early draining reject here: the admission gate runs after body
     // await/validation so a stored idempotency replay wins over 503.
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    const keyed = requireIdempotencyKey(c);
-    if ("response" in keyed) {
-      return keyed.response;
-    }
-    const parsedBody = await parseJsonBodyFor(c, PostMessageRequestSchema);
-    if (!parsedBody.ok) {
-      return parsedBody.response;
-    }
+    const pre = await preflightKeyedJson(c, {
+      uuids: [["session", "sessionId"]],
+      schema: PostMessageRequestSchema,
+    });
+    if (!pre.ok) return pre.response;
     // Draining admission re-check immediately before queueing (no await
     // between here and repo.postMessage, so a drain that begins mid-flight
     // cannot slip a fresh mutation into the queue). A stored response for
@@ -287,10 +271,10 @@ export function registerSessionsRoutes(app: Hono, ctx: AppRouteContext): void {
     if (isDraining()) {
       const replayed = tryReplayStoredMessage(
         c,
-        session.id,
-        keyed.key,
-        parsedBody.data.text,
-        parsedBody.data.uiContext as Record<string, unknown>,
+        pre.ids.session,
+        pre.key,
+        pre.data.text,
+        pre.data.uiContext as Record<string, unknown>,
         started,
       );
       if (replayed !== null) {
@@ -300,19 +284,19 @@ export function registerSessionsRoutes(app: Hono, ctx: AppRouteContext): void {
     }
     try {
       const out = repo.postMessage(
-        session.id,
+        pre.ids.session,
         {
-          text: parsedBody.data.text,
-          uiContext: parsedBody.data.uiContext as Record<string, unknown>,
+          text: pre.data.text,
+          uiContext: pre.data.uiContext as Record<string, unknown>,
         },
-        { key: keyed.key, now: now(), timeZone: config.timeZone },
+        { key: pre.key, now: now(), timeZone: config.timeZone },
       );
       const body = PostMessageResponseSchema.parse(out.body);
       logger.info("http.sessions.messages", {
-        sessionId: session.id,
+        sessionId: pre.ids.session,
         turnId: body.turnId,
         status: out.status,
-        bytes: parsedBody.bytes,
+        bytes: pre.bytes,
         durationMs: Math.max(now() - started, 0),
       });
       return c.json(body, out.status as 202);
@@ -327,22 +311,14 @@ export function registerSessionsRoutes(app: Hono, ctx: AppRouteContext): void {
     const started = now();
     // No early draining reject here: the admission gate runs after body
     // await/validation so a stored idempotency replay wins over 503.
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    const turn = requireUuid(c, c.req.param("turnId"), "turnId");
-    if ("response" in turn) {
-      return turn.response;
-    }
-    const keyed = requireIdempotencyKey(c);
-    if ("response" in keyed) {
-      return keyed.response;
-    }
-    const parsed = await parseJsonBodyFor(c, PostRetryRequestSchema);
-    if (!parsed.ok) {
-      return parsed.response;
-    }
+    const pre = await preflightKeyedJson(c, {
+      uuids: [
+        ["session", "sessionId"],
+        ["turn", "turnId"],
+      ],
+      schema: PostRetryRequestSchema,
+    });
+    if (!pre.ok) return pre.response;
     // Draining admission re-check immediately before queueing (no await
     // between here and repo.postRetry, so a drain that begins mid-flight
     // cannot slip a fresh mutation into the queue). A stored response for
@@ -351,9 +327,9 @@ export function registerSessionsRoutes(app: Hono, ctx: AppRouteContext): void {
     if (isDraining()) {
       const replayed = tryReplayStoredRetry(
         c,
-        session.id,
-        turn.id,
-        keyed.key,
+        pre.ids.session,
+        pre.ids.turn,
+        pre.key,
         started,
       );
       if (replayed !== null) {
@@ -362,14 +338,14 @@ export function registerSessionsRoutes(app: Hono, ctx: AppRouteContext): void {
       return shuttingDown(c);
     }
     try {
-      const out = repo.postRetry(session.id, turn.id, {
-        key: keyed.key,
+      const out = repo.postRetry(pre.ids.session, pre.ids.turn, {
+        key: pre.key,
         now: now(),
       });
       const body = PostMessageResponseSchema.parse(out.body);
       logger.info("http.sessions.retries", {
-        sessionId: session.id,
-        turnId: turn.id,
+        sessionId: pre.ids.session,
+        turnId: pre.ids.turn,
         status: out.status,
         durationMs: Math.max(now() - started, 0),
       });
@@ -383,27 +359,26 @@ export function registerSessionsRoutes(app: Hono, ctx: AppRouteContext): void {
 
   app.post("/api/sessions/:sessionId/runs/:runId/cancel", async (c) => {
     const started = now();
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    const run = requireUuid(c, c.req.param("runId"), "runId");
-    if ("response" in run) {
-      return run.response;
-    }
+    const pre = preflightRoute(c, {
+      uuids: [
+        ["session", "sessionId"],
+        ["run", "runId"],
+      ],
+    });
+    if (!pre.ok) return pre.response;
     const parsed = await parseJsonBodyFor(c, CancelRunRequestSchema);
     if (!parsed.ok) {
       return parsed.response;
     }
     try {
       // Engine.cancel commits the DB transition first, then aborts (§11.3).
-      const out = engine.cancel(session.id, run.id);
+      const out = engine.cancel(pre.ids.session, pre.ids.run);
       const body = CancelRunResponseSchema.parse({
-        run: { id: run.id, status: out.status },
+        run: { id: pre.ids.run, status: out.status },
       });
       logger.info("http.runs.cancel", {
-        sessionId: session.id,
-        runId: run.id,
+        sessionId: pre.ids.session,
+        runId: pre.ids.run,
         status: out.status,
         durationMs: Math.max(now() - started, 0),
       });
@@ -417,15 +392,13 @@ export function registerSessionsRoutes(app: Hono, ctx: AppRouteContext): void {
 
   // Bounded proposed-action list (session-scoped, ordered newest-first).
   app.get("/api/sessions/:sessionId/proposals", (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    if (!strictQuery(c, []).ok) {
-      return validationError(c);
-    }
+    const pre = preflightRoute(c, {
+      uuids: [["session", "sessionId"]],
+      strictQuery: [],
+    });
+    if (!pre.ok) return pre.response;
     try {
-      const body = repo.listProposals(session.id);
+      const body = repo.listProposals(pre.ids.session);
       ProposalsListResponseSchema.parse(body);
       return c.json(body, 200);
     } catch (error) {
@@ -440,25 +413,14 @@ export function registerSessionsRoutes(app: Hono, ctx: AppRouteContext): void {
     "/api/sessions/:sessionId/proposals/:proposalId/approve",
     async (c) => {
       const started = now();
-      const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-      if ("response" in session) {
-        return session.response;
-      }
-      const proposal = requireUuid(c, c.req.param("proposalId"), "proposalId");
-      if ("response" in proposal) {
-        return proposal.response;
-      }
-      const keyed = requireIdempotencyKey(c);
-      if ("response" in keyed) {
-        return keyed.response;
-      }
-      const parsedBody = await parseJsonBodyFor(
-        c,
-        ProposalApproveRequestSchema,
-      );
-      if (!parsedBody.ok) {
-        return parsedBody.response;
-      }
+      const pre = await preflightKeyedJson(c, {
+        uuids: [
+          ["session", "sessionId"],
+          ["proposal", "proposalId"],
+        ],
+        schema: ProposalApproveRequestSchema,
+      });
+      if (!pre.ok) return pre.response;
       // Per-tool disabled composition: resolve the proposal FIRST
       // (ownership-safe bounded read, no mutation), then admit ONLY the
       // tool's own surface BEFORE any repository mutation/grant/queue.
@@ -469,9 +431,9 @@ export function registerSessionsRoutes(app: Hono, ctx: AppRouteContext): void {
       // inside repo.approveProposal below and are unchanged here.
       let proposalTool: string;
       try {
-        const listed = repo.listProposals(session.id);
+        const listed = repo.listProposals(pre.ids.session);
         const found = listed.proposals.find(
-          (entry) => entry.proposalId === proposal.id,
+          (entry) => entry.proposalId === pre.ids.proposal,
         );
         if (found === undefined) {
           return apiError(c, 404, "not_found", "resource not found");
@@ -504,10 +466,10 @@ export function registerSessionsRoutes(app: Hono, ctx: AppRouteContext): void {
       if (isDraining()) {
         const replayed = tryReplayStoredApprove(
           c,
-          session.id,
-          proposal.id,
-          parsedBody.data.proposalHash,
-          keyed.key,
+          pre.ids.session,
+          pre.ids.proposal,
+          pre.data.proposalHash,
+          pre.key,
           started,
         );
         if (replayed !== null) {
@@ -517,17 +479,17 @@ export function registerSessionsRoutes(app: Hono, ctx: AppRouteContext): void {
       }
       try {
         const out = repo.approveProposal(
-          session.id,
-          proposal.id,
-          { proposalHash: parsedBody.data.proposalHash },
-          { key: keyed.key, now: now(), timeZone: config.timeZone },
+          pre.ids.session,
+          pre.ids.proposal,
+          { proposalHash: pre.data.proposalHash },
+          { key: pre.key, now: now(), timeZone: config.timeZone },
         );
         const body = ProposalApprove202ResponseSchema.parse(out.body);
         logger.info("http.proposals.approve", {
-          sessionId: session.id,
-          proposalId: proposal.id,
+          sessionId: pre.ids.session,
+          proposalId: pre.ids.proposal,
           status: out.status,
-          bytes: parsedBody.bytes,
+          bytes: pre.bytes,
           durationMs: Math.max(now() - started, 0),
         });
         return c.json(body, out.status as 202);
@@ -541,20 +503,17 @@ export function registerSessionsRoutes(app: Hono, ctx: AppRouteContext): void {
   // persisted execution status, the external-call marker (the exact Stop
   // boundary), and the real receipt once terminal. Bounded read, no writes.
   app.get("/api/sessions/:sessionId/proposals/:proposalId/execution", (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    const proposal = requireUuid(c, c.req.param("proposalId"), "proposalId");
-    if ("response" in proposal) {
-      return proposal.response;
-    }
-    if (!strictQuery(c, []).ok) {
-      return validationError(c);
-    }
+    const pre = preflightRoute(c, {
+      uuids: [
+        ["session", "sessionId"],
+        ["proposal", "proposalId"],
+      ],
+      strictQuery: [],
+    });
+    if (!pre.ok) return pre.response;
     try {
       const body = ProposalExecutionViewSchema.parse(
-        repo.getProposalExecution(session.id, proposal.id),
+        repo.getProposalExecution(pre.ids.session, pre.ids.proposal),
       );
       return c.json(body, 200);
     } catch (error) {
@@ -569,14 +528,13 @@ export function registerSessionsRoutes(app: Hono, ctx: AppRouteContext): void {
     "/api/sessions/:sessionId/proposals/:proposalId/reject",
     async (c) => {
       const started = now();
-      const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-      if ("response" in session) {
-        return session.response;
-      }
-      const proposal = requireUuid(c, c.req.param("proposalId"), "proposalId");
-      if ("response" in proposal) {
-        return proposal.response;
-      }
+      const pre = preflightRoute(c, {
+        uuids: [
+          ["session", "sessionId"],
+          ["proposal", "proposalId"],
+        ],
+      });
+      if (!pre.ok) return pre.response;
       if (c.req.header("idempotency-key") !== undefined) {
         // Keyless route: carrying a key is not this route's invention.
         return validationError(c, "idempotency-key is not used for reject");
@@ -587,15 +545,15 @@ export function registerSessionsRoutes(app: Hono, ctx: AppRouteContext): void {
       }
       try {
         const out = repo.rejectProposal(
-          session.id,
-          proposal.id,
+          pre.ids.session,
+          pre.ids.proposal,
           { proposalHash: parsedBody.data.proposalHash },
           { now: now(), timeZone: config.timeZone },
         );
         const body = ProposalRejectResponseSchema.parse(out.body);
         logger.info("http.proposals.reject", {
-          sessionId: session.id,
-          proposalId: proposal.id,
+          sessionId: pre.ids.session,
+          proposalId: pre.ids.proposal,
           status: out.status,
           bytes: parsedBody.bytes,
           durationMs: Math.max(now() - started, 0),
@@ -615,13 +573,15 @@ export function registerSessionsRoutes(app: Hono, ctx: AppRouteContext): void {
     if (agora === null) {
       return apiError(c, 404, "not_found", "resource not found");
     }
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) return session.response;
-    if (!strictQuery(c, []).ok) return validationError(c);
+    const pre = preflightRoute(c, {
+      uuids: [["session", "sessionId"]],
+      strictQuery: [],
+    });
+    if (!pre.ok) return pre.response;
     try {
-      repo.getSession(session.id);
+      repo.getSession(pre.ids.session);
       const proposals = agora
-        .listForSession(session.id)
+        .listForSession(pre.ids.session)
         .slice(0, 100)
         .map((row) => agoraProposalView(row));
       return c.json(AgoraHttpListResponseSchema.parse({ proposals }), 200);
@@ -635,16 +595,19 @@ export function registerSessionsRoutes(app: Hono, ctx: AppRouteContext): void {
     if (agora === null) {
       return apiError(c, 404, "not_found", "resource not found");
     }
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) return session.response;
-    const proposal = requireUuid(c, c.req.param("proposalId"), "proposalId");
-    if ("response" in proposal) return proposal.response;
-    if (!strictQuery(c, []).ok) return validationError(c);
+    const pre = preflightRoute(c, {
+      uuids: [
+        ["session", "sessionId"],
+        ["proposal", "proposalId"],
+      ],
+      strictQuery: [],
+    });
+    if (!pre.ok) return pre.response;
     try {
-      repo.getSession(session.id);
+      repo.getSession(pre.ids.session);
       const body = AgoraHttpShowResponseSchema.parse({
         proposal: agoraProposalView(
-          agora.showForSession(proposal.id, session.id),
+          agora.showForSession(pre.ids.proposal, pre.ids.session),
         ),
       });
       return c.json(body, 200);
@@ -662,26 +625,29 @@ export function registerSessionsRoutes(app: Hono, ctx: AppRouteContext): void {
       if (agora === null) {
         return apiError(c, 404, "not_found", "resource not found");
       }
-      const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-      if ("response" in session) return session.response;
-      const proposal = requireUuid(c, c.req.param("proposalId"), "proposalId");
-      if ("response" in proposal) return proposal.response;
+      const pre = preflightRoute(c, {
+        uuids: [
+          ["session", "sessionId"],
+          ["proposal", "proposalId"],
+        ],
+      });
+      if (!pre.ok) return pre.response;
       const parsed = await parseJsonBodyFor(c, AgoraHttpDecisionRequestSchema);
       if (!parsed.ok) return parsed.response;
       try {
-        repo.getSession(session.id);
+        repo.getSession(pre.ids.session);
         const row = agora.approveForSession(
-          proposal.id,
+          pre.ids.proposal,
           parsed.data.payloadHash,
-          session.id,
+          pre.ids.session,
           now(),
         );
         const body = AgoraHttpDecisionResponseSchema.parse({
           proposal: agoraProposalView(row),
         });
         logger.info("http.agora.approve", {
-          sessionId: session.id,
-          proposalId: proposal.id,
+          sessionId: pre.ids.session,
+          proposalId: pre.ids.proposal,
           status: row.status,
         });
         return c.json(body, 200);
@@ -699,26 +665,29 @@ export function registerSessionsRoutes(app: Hono, ctx: AppRouteContext): void {
       if (agora === null) {
         return apiError(c, 404, "not_found", "resource not found");
       }
-      const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-      if ("response" in session) return session.response;
-      const proposal = requireUuid(c, c.req.param("proposalId"), "proposalId");
-      if ("response" in proposal) return proposal.response;
+      const pre = preflightRoute(c, {
+        uuids: [
+          ["session", "sessionId"],
+          ["proposal", "proposalId"],
+        ],
+      });
+      if (!pre.ok) return pre.response;
       const parsed = await parseJsonBodyFor(c, AgoraHttpDecisionRequestSchema);
       if (!parsed.ok) return parsed.response;
       try {
-        repo.getSession(session.id);
+        repo.getSession(pre.ids.session);
         const row = agora.rejectForSession(
-          proposal.id,
+          pre.ids.proposal,
           parsed.data.payloadHash,
-          session.id,
+          pre.ids.session,
           now(),
         );
         const body = AgoraHttpDecisionResponseSchema.parse({
           proposal: agoraProposalView(row),
         });
         logger.info("http.agora.reject", {
-          sessionId: session.id,
-          proposalId: proposal.id,
+          sessionId: pre.ids.session,
+          proposalId: pre.ids.proposal,
           status: row.status,
         });
         return c.json(body, 200);
@@ -737,10 +706,13 @@ export function registerSessionsRoutes(app: Hono, ctx: AppRouteContext): void {
       if (agora === null) {
         return apiError(c, 404, "not_found", "resource not found");
       }
-      const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-      if ("response" in session) return session.response;
-      const proposal = requireUuid(c, c.req.param("proposalId"), "proposalId");
-      if ("response" in proposal) return proposal.response;
+      const pre = preflightRoute(c, {
+        uuids: [
+          ["session", "sessionId"],
+          ["proposal", "proposalId"],
+        ],
+      });
+      if (!pre.ok) return pre.response;
       const parsed = await parseJsonBodyFor(c, AgoraHttpSendRequestSchema);
       if (!parsed.ok) return parsed.response;
       // No idempotency replay exists for a send; during drain refuse the new
@@ -748,15 +720,19 @@ export function registerSessionsRoutes(app: Hono, ctx: AppRouteContext): void {
       if (isDraining()) return shuttingDown(c);
       const endAgoraSend = controls.beginAgoraSend();
       try {
-        repo.getSession(session.id);
-        const result = await agora.send(proposal.id, parsed.data.payloadHash, {
-          sessionId: session.id,
-          now: now(),
-          // Explicit human Send click: may consume a browser approval.
-          actor: "human",
-        });
+        repo.getSession(pre.ids.session);
+        const result = await agora.send(
+          pre.ids.proposal,
+          parsed.data.payloadHash,
+          {
+            sessionId: pre.ids.session,
+            now: now(),
+            // Explicit human Send click: may consume a browser approval.
+            actor: "human",
+          },
+        );
         if (result.kind === "throttled") {
-          const row = agora.showForSession(proposal.id, session.id);
+          const row = agora.showForSession(pre.ids.proposal, pre.ids.session);
           c.header(
             "Retry-After",
             String(Math.max(1, Math.ceil(result.retryAfterMs / 1000))),
@@ -771,7 +747,7 @@ export function registerSessionsRoutes(app: Hono, ctx: AppRouteContext): void {
           );
         }
         if (result.kind === "key_missing") {
-          const row = agora.showForSession(proposal.id, session.id);
+          const row = agora.showForSession(pre.ids.proposal, pre.ids.session);
           return c.json(
             AgoraHttpSendResponseSchema.parse({
               outcome: "key_missing",
@@ -782,8 +758,8 @@ export function registerSessionsRoutes(app: Hono, ctx: AppRouteContext): void {
           );
         }
         logger.info("http.agora.send", {
-          sessionId: session.id,
-          proposalId: proposal.id,
+          sessionId: pre.ids.session,
+          proposalId: pre.ids.proposal,
           status: result.kind,
         });
         return c.json(
@@ -805,10 +781,8 @@ export function registerSessionsRoutes(app: Hono, ctx: AppRouteContext): void {
   /* ---------------- history ---------------- */
 
   app.get("/api/sessions/:sessionId/history", (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
+    const pre = preflightRoute(c, { uuids: [["session", "sessionId"]] });
+    if (!pre.ok) return pre.response;
     const parsed = parseQuery(
       c,
       ["beforePosition", "limit"],
@@ -824,7 +798,7 @@ export function registerSessionsRoutes(app: Hono, ctx: AppRouteContext): void {
       if (parsed.data.beforePosition !== undefined) {
         historyQuery.beforePosition = parsed.data.beforePosition;
       }
-      const body = repo.getHistory(session.id, historyQuery);
+      const body = repo.getHistory(pre.ids.session, historyQuery);
       return c.json(body, 200);
     } catch (error) {
       return mapDomainError(c, error);
@@ -834,20 +808,19 @@ export function registerSessionsRoutes(app: Hono, ctx: AppRouteContext): void {
   /* ---------------- events ---------------- */
 
   app.get("/api/sessions/:sessionId/runs/:runId/events", (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    const run = requireUuid(c, c.req.param("runId"), "runId");
-    if ("response" in run) {
-      return run.response;
-    }
+    const pre = preflightRoute(c, {
+      uuids: [
+        ["session", "sessionId"],
+        ["run", "runId"],
+      ],
+    });
+    if (!pre.ok) return pre.response;
     const parsed = parseQuery(c, ["after", "limit"], EventsQuerySchema);
     if (!parsed.ok) {
       return parsed.response;
     }
     try {
-      const body = repo.getEvents(session.id, run.id, {
+      const body = repo.getEvents(pre.ids.session, pre.ids.run, {
         after: parsed.data.after,
         limit: parsed.data.limit,
       });
@@ -865,20 +838,17 @@ export function registerSessionsRoutes(app: Hono, ctx: AppRouteContext): void {
   // the over-large cursor invisible there. Session ownership enforced
   // (foreign runs are 404, never 403); strict empty query.
   app.get("/api/sessions/:sessionId/runs/:runId/status", (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    const run = requireUuid(c, c.req.param("runId"), "runId");
-    if ("response" in run) {
-      return run.response;
-    }
-    if (!strictQuery(c, []).ok) {
-      return validationError(c);
-    }
+    const pre = preflightRoute(c, {
+      uuids: [
+        ["session", "sessionId"],
+        ["run", "runId"],
+      ],
+      strictQuery: [],
+    });
+    if (!pre.ok) return pre.response;
     try {
-      const owned = repo.getRun(run.id);
-      if (owned.sessionId !== session.id) {
+      const owned = repo.getRun(pre.ids.run);
+      if (owned.sessionId !== pre.ids.session) {
         return apiError(c, 404, "not_found", "resource not found");
       }
       const body = RunStatusResponseSchema.parse({
@@ -909,16 +879,14 @@ export function registerSessionsRoutes(app: Hono, ctx: AppRouteContext): void {
   // UUID path param; a missing session 404s before any projection read.
   // Session isolation is inherent: getActiveRun is session-scoped.
   app.get("/api/sessions/:sessionId/active-run", (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    if (!strictQuery(c, []).ok) {
-      return validationError(c);
-    }
+    const pre = preflightRoute(c, {
+      uuids: [["session", "sessionId"]],
+      strictQuery: [],
+    });
+    if (!pre.ok) return pre.response;
     try {
-      repo.getSession(session.id);
-      const active = repo.getActiveRun(session.id);
+      repo.getSession(pre.ids.session);
+      const active = repo.getActiveRun(pre.ids.session);
       const body = ActiveRunResponseSchema.parse({
         run:
           active === null
@@ -939,14 +907,13 @@ export function registerSessionsRoutes(app: Hono, ctx: AppRouteContext): void {
   /* ---------------- idempotency lookup ---------------- */
 
   app.get("/api/sessions/:sessionId/idempotency/:key", (c) => {
-    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
-    if ("response" in session) {
-      return session.response;
-    }
-    const key = requireUuid(c, c.req.param("key"), "idempotency key");
-    if ("response" in key) {
-      return key.response;
-    }
+    const pre = preflightRoute(c, {
+      uuids: [
+        ["session", "sessionId"],
+        ["key", "key", "idempotency key"],
+      ],
+    });
+    if (!pre.ok) return pre.response;
     const parsedQuery = parseQuery(c, ["scope"], IdempotencyLookupQuerySchema);
     if (!parsedQuery.ok) {
       return parsedQuery.response;
@@ -955,15 +922,15 @@ export function registerSessionsRoutes(app: Hono, ctx: AppRouteContext): void {
     // even when nothing is stored (fail closed on ghost sessions).
     if (parsedQuery.data.scope === IDEMPOTENCY_SCOPE_SESSIONS_CREATE) {
       try {
-        repo.getSession(session.id);
+        repo.getSession(pre.ids.session);
       } catch (error) {
         return mapDomainError(c, error);
       }
     }
     try {
       const found = repo.lookupIdempotencyForSession(
-        session.id,
-        key.id,
+        pre.ids.session,
+        pre.ids.key,
         parsedQuery.data.scope,
       );
       if (
@@ -972,7 +939,7 @@ export function registerSessionsRoutes(app: Hono, ctx: AppRouteContext): void {
       ) {
         // Ownership: the stored session must equal the path session.
         const stored = CreateSessionResponseSchema.safeParse(found.body);
-        if (!stored.success || stored.data.sessionId !== session.id) {
+        if (!stored.success || stored.data.sessionId !== pre.ids.session) {
           return apiError(c, 404, "not_found", "resource not found");
         }
       }
