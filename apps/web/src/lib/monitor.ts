@@ -5,7 +5,9 @@
 // PRIVACY: values are numbers/strings only, so the UI never needs HTML and
 // every card renders through text interpolation.
 
-export interface MonitorGpu {
+import { isRecord } from "./view_shared.js";
+
+interface MonitorGpu {
   readonly index: number;
   readonly name: string;
   readonly util: number | null;
@@ -16,7 +18,7 @@ export interface MonitorGpu {
   readonly powerLimitW: number | null;
 }
 
-export interface MonitorRequest {
+interface MonitorRequest {
   readonly at: number;
   readonly runId: string;
   readonly step: number;
@@ -29,7 +31,7 @@ export interface MonitorRequest {
   readonly outputTokS: number | null;
 }
 
-export interface MonitorGpuHistory {
+interface MonitorGpuHistory {
   readonly index: number;
   readonly util: readonly (number | null)[];
   readonly memUsedMiB: readonly (number | null)[];
@@ -96,10 +98,6 @@ const EMPTY_GPU_HISTORY: MonitorGpuHistory = {
   tempC: [],
   powerW: [],
 };
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}
 
 function isFiniteNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
@@ -248,7 +246,7 @@ export function webSearchLabel(status: string): string {
 }
 
 /** Thousands grouping without locale-dependent output. */
-export function formatThousands(value: number): string {
+function formatThousands(value: number): string {
   const rounded = Math.round(value);
   const sign = rounded < 0 ? "-" : "";
   const digits = String(Math.abs(rounded));
@@ -273,7 +271,7 @@ export function formatPercent(
   return `${value.toFixed(digits)}%`;
 }
 
-export function formatGiB(mib: number | null | undefined): string {
+function formatGiB(mib: number | null | undefined): string {
   if (!isFiniteNumber(mib)) return "—";
   return (mib / 1024).toFixed(1);
 }

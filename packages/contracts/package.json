@@ -10,6 +10,7 @@
     "lint": "biome check src test"
   },
   "dependencies": {
+    "@companion/model-local": "workspace:*",
     "zod": "4.5.4"
   },
   "devDependencies": {

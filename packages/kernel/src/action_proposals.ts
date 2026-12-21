@@ -72,6 +72,7 @@ import {
   RepositoryNotFoundError,
   RepositoryValidationError,
 } from "./errors.js";
+import { truncateCodePoints } from "./kernel_validation.js";
 
 /**
  * Narrow repository event callback interface supplied at construction.
@@ -539,7 +540,7 @@ function previewTitle(raw: string): string {
   if (collapsed.length === 0) {
     return "calendar event";
   }
-  return Array.from(collapsed).slice(0, 128).join("");
+  return truncateCodePoints(collapsed, 128);
 }
 
 /**

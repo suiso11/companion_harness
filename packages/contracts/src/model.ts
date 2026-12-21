@@ -1,3 +1,7 @@
+import {
+  MODEL_LOCAL_ERROR_CODES,
+  MODEL_LOCAL_INVALID_RESPONSE_CAUSES,
+} from "@companion/model-local";
 import { z } from "zod";
 
 /**
@@ -169,44 +173,17 @@ export type ModelStepCompletedPayload = z.infer<
 
 /**
  * Closed gateway (model-local) error vocabulary retained as safe diagnostic
- * detail beside the unchanged public M2 code. Mirrors the provider-neutral
+ * detail beside the unchanged public M2 code. Aliases the provider-neutral
  * `@companion/model-local` code list; every value is a fixed literal, so no
  * raw provider text, body, header, prompt, or reasoning can travel here.
  */
-export const MODEL_GATEWAY_ERROR_CODES = [
-  "invalid_base_url",
-  "unsupported_capability",
-  "invalid_request",
-  "invalid_response",
-  "tool_call_invalid",
-  "answer_invalid",
-  "request_failed",
-  "transport_error",
-  "timeout",
-] as const;
+export const MODEL_GATEWAY_ERROR_CODES = MODEL_LOCAL_ERROR_CODES;
 export type ModelGatewayErrorCode = (typeof MODEL_GATEWAY_ERROR_CODES)[number];
 export const ModelGatewayErrorCodeSchema = z.enum(MODEL_GATEWAY_ERROR_CODES);
 
 /** Closed `invalid_response` cause vocabulary (no bytes are ever included). */
-export const MODEL_INVALID_RESPONSE_CAUSES = [
-  "response_too_large",
-  "malformed_json",
-  "sse_line_invalid",
-  "chunk_shape_invalid",
-  "content_too_long",
-  "tool_call_shape_invalid",
-  "tool_call_arguments_too_large",
-  "stream_incomplete",
-  "trailing_data",
-  "unexpected_content_type",
-  "response_shape_invalid",
-  "result_shape_invalid",
-  "usage_invalid",
-  "encoding_invalid",
-  "connection_refused",
-  "connection_reset",
-  "connection_closed",
-] as const;
+export const MODEL_INVALID_RESPONSE_CAUSES =
+  MODEL_LOCAL_INVALID_RESPONSE_CAUSES;
 export type ModelInvalidResponseCause =
   (typeof MODEL_INVALID_RESPONSE_CAUSES)[number];
 export const ModelInvalidResponseCauseSchema = z.enum(

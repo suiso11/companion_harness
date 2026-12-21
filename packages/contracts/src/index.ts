@@ -615,6 +615,7 @@ export {
   daysInStrictMonth,
   isStrictCalendarInstant,
   parseStrictCalendarInstantMs,
+  strictUtcMs,
 } from "./instant.js";
 export type {
   MemoryDetailResponse,

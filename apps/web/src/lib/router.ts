@@ -135,13 +135,6 @@ export const DEV_NAV: readonly NavItem[] = [
   navItem("/settings", "APIキー"),
 ];
 
-/** Feature section ids hidden on a page (chat stays visible for context). */
-export function hiddenSectionIds(active: FeatureRoute): string[] {
-  return FEATURE_ROUTES.filter((route) => route.path !== active.path).map(
-    (route) => route.sectionId,
-  );
-}
-
 /**
  * Normalizes the trailing slash so `/memory/` and `/memory` match.
  * `/diary/<YYYY-MM-DD>` resolves to a copy of the diary route with `day` set.

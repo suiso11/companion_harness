@@ -33,7 +33,7 @@ export interface ActivityRun {
   readonly counts: Readonly<Record<string, number>>;
 }
 
-export interface ActivityOpWindow {
+interface ActivityOpWindow {
   readonly runs: number;
   readonly failed: number;
   readonly counts: Readonly<Record<string, number>>;
@@ -66,8 +66,8 @@ export interface ActivitySummary {
   >;
 }
 
-export type LearningProposalStatus = "pending" | "approved" | "rejected";
-export type LearningProposalKind =
+type LearningProposalStatus = "pending" | "approved" | "rejected";
+type LearningProposalKind =
   | "observation"
   | "user_confirmed_feedback"
   | "model_inference";
@@ -111,7 +111,7 @@ const ERROR_LABELS: Record<string, string> = {
   invalid_response: "応答形式が不正",
 };
 
-export function errorLabel(code: string | null | undefined): string {
+function errorLabel(code: string | null | undefined): string {
   if (code === null || code === undefined || code.length === 0) {
     return "不明";
   }
@@ -130,7 +130,7 @@ export function resultLabel(run: ActivityRun): string {
   return "成功";
 }
 
-export type StatusTone = "ok" | "degraded" | "failed" | "preempted";
+type StatusTone = "ok" | "degraded" | "failed" | "preempted";
 
 export function statusTone(run: ActivityRun): StatusTone {
   if (!run.ok) return run.errorCode === "preempted" ? "preempted" : "failed";
@@ -269,7 +269,7 @@ export function formatRunCounts(run: ActivityRun): string {
   return parts.length === 0 ? "—" : parts.join(" / ");
 }
 
-export interface SummaryCard {
+interface SummaryCard {
   readonly key: string;
   readonly label: string;
   readonly value: number;
@@ -341,7 +341,7 @@ export function formatActivityTime(ms: number): string {
   return `${pad(date.getMonth() + 1)}/${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
-export interface DailyBucket {
+interface DailyBucket {
   readonly label: string;
   readonly count: number;
 }
@@ -396,7 +396,7 @@ export function latestLabel(
   return latest === null ? "未実行" : formatActivityTime(latest.finishedAt);
 }
 
-export const STATUS_LABELS: Record<LearningProposalStatus, string> = {
+const STATUS_LABELS: Record<LearningProposalStatus, string> = {
   pending: "保留",
   approved: "承認",
   rejected: "却下",
@@ -406,7 +406,7 @@ export function statusLabel(status: LearningProposalStatus): string {
   return STATUS_LABELS[status];
 }
 
-export const PROPOSAL_KIND_LABELS: Record<LearningProposalKind, string> = {
+const PROPOSAL_KIND_LABELS: Record<LearningProposalKind, string> = {
   observation: "観察",
   user_confirmed_feedback: "ユーザー確認済み",
   model_inference: "モデル推論",
@@ -613,20 +613,16 @@ export function parseLearningProposals(
 
 /* ---------------- memory content statistics (read-only) --------------- */
 
-export type MemoryKind =
-  | "user_fact"
-  | "model_inference"
-  | "summary"
-  | "correction";
-export type MemoryStatus = "active" | "retired" | "superseded" | "archived";
+type MemoryKind = "user_fact" | "model_inference" | "summary" | "correction";
+type MemoryStatus = "active" | "retired" | "superseded" | "archived";
 
-export const MEMORY_KIND_ORDER: readonly MemoryKind[] = [
+const MEMORY_KIND_ORDER: readonly MemoryKind[] = [
   "user_fact",
   "model_inference",
   "summary",
   "correction",
 ];
-export const MEMORY_STATUS_ORDER: readonly MemoryStatus[] = [
+const MEMORY_STATUS_ORDER: readonly MemoryStatus[] = [
   "active",
   "retired",
   "superseded",
@@ -655,18 +651,18 @@ export interface MemoryStats {
   readonly truncated: boolean;
 }
 
-export interface MemoryImportanceBucket {
+interface MemoryImportanceBucket {
   readonly lt: number;
   readonly count: number;
 }
 
-export interface MemoryStatsImportance {
+interface MemoryStatsImportance {
   readonly scored: number;
   readonly unscored: number;
   readonly buckets: readonly MemoryImportanceBucket[];
 }
 
-export interface MemoryImportanceBar extends MemoryStatsCard {
+interface MemoryImportanceBar extends MemoryStatsCard {
   readonly percent: number;
 }
 
@@ -681,13 +677,13 @@ export const MEMORY_IMPORTANCE_LABELS: readonly string[] = [
   "0.8–1.0",
 ];
 
-export interface MemoryStatsCard {
+interface MemoryStatsCard {
   readonly key: string;
   readonly label: string;
   readonly value: number;
 }
 
-export interface MemoryKindBar extends MemoryStatsCard {
+interface MemoryKindBar extends MemoryStatsCard {
   readonly percent: number;
 }
 

@@ -1,11 +1,9 @@
 <script lang="ts">
-// Native port of the AV shadow-deliberation consumer panel (legacy
-// `apps/server/src/ui/shadow_panel.ts`, markup from `ui/page.ts`).
+// Native AV shadow-deliberation consumer panel.
 //
-// Same DOM ids / API endpoints / notices as the legacy panel, so the e2e
-// specs run unchanged. The pure guards/labels/state types are SHARED with
-// the legacy panel via `lib/shadow_shared.ts` (one source of truth); only
-// the imperative DOM rendering becomes Svelte runes.
+// Same DOM ids / API endpoints / notices as the original panel, so the e2e
+// specs run unchanged. Pure guards/labels/state types live in
+// `lib/shadow_shared.ts`.
 //
 // Boundaries preserved exactly (pinned by regressions):
 // - Trial-only: jobs render as 未実行 records, never success/granted. An

@@ -22,10 +22,11 @@
 
 import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
-import type { TrustedRuntimeObservation } from "@companion/contracts";
+import {
+  type TrustedRuntimeObservation,
+  UUID_V4_REGEX,
+} from "@companion/contracts";
 
-const UUID_V4_RE =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const TICKS_RE = /^[1-9][0-9]{0,19}$/;
 
@@ -34,7 +35,7 @@ export function expectedTrialScopeUnit(
   executionId: string,
   taskHash: string,
 ): string {
-  if (!UUID_V4_RE.test(executionId))
+  if (!UUID_V4_REGEX.test(executionId))
     throw new Error("expectedTrialScopeUnit: executionId must be a UUID v4");
   if (!SHA256_HEX_RE.test(taskHash))
     throw new Error("expectedTrialScopeUnit: taskHash must be sha256 hex");

@@ -202,22 +202,35 @@ export function readIdempotencyRow(
   scope: string,
   key: string,
 ): {
+  scope: string;
+  key: string;
   requestHash: string;
   responseStatus: number;
   responseBody: string;
+  createdAt: number;
 } | null {
   const row = db
     .prepare(
-      "SELECT request_hash, response_status, response_body FROM api_idempotency WHERE scope = ? AND key = ?",
+      "SELECT scope, key, request_hash, response_status, response_body, created_at FROM api_idempotency WHERE scope = ? AND key = ?",
     )
     .get(scope, key) as
-    | { request_hash: string; response_status: number; response_body: string }
+    | {
+        scope: string;
+        key: string;
+        request_hash: string;
+        response_status: number;
+        response_body: string;
+        created_at: number;
+      }
     | undefined;
   if (row === undefined) return null;
   return {
+    scope: row.scope,
+    key: row.key,
     requestHash: row.request_hash,
     responseStatus: row.response_status,
     responseBody: row.response_body,
+    createdAt: row.created_at,
   };
 }
 

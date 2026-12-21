@@ -48,6 +48,7 @@ import {
   ConversationProposalViewSchema,
   type CreateSessionResponse,
   CreateSessionResponseSchema,
+  countCodePoints,
   DeadlineScheduleViewSchema,
   EventsQuerySchema,
   type FrozenContext,
@@ -77,8 +78,6 @@ import {
   isTerminalStatus,
   LatestEventsResponseSchema,
   type LatestRunEvent,
-  type LatestRunEventType,
-  LatestRunEventTypeSchema,
   LearningEvidenceAttachRequestSchema,
   LearningEvidenceListQuerySchema,
   type LearningEvidenceListResponse,
@@ -94,7 +93,6 @@ import {
   type LearningHypothesisView,
   LearningHypothesisViewSchema,
   LearningProposeRequestSchema,
-  type M0RunEventType,
   type M2ModelErrorCode,
   M2ModelErrorCodeSchema,
   type M2ModelStepEventType,
@@ -154,7 +152,6 @@ import {
   PurposeViewSchema,
   parseRunErrorCode,
   parseRunEvent,
-  parseRunEventPayload,
   parseRunResult,
   parseTurnInput,
   proposalApproveScope,
@@ -172,7 +169,6 @@ import {
   ReferenceListResponseSchema,
   type ReferenceSetDetailResponse,
   ReferenceSetDetailResponseSchema,
-  RUN_EVENT_SCHEMA_VERSION,
   type RunMemoryStatus,
   RunMemoryStatusSchema,
   type RunResult,
@@ -296,6 +292,7 @@ import {
   isUuidV4,
   requestHash,
   sha256Hex,
+  withImmediateTx,
 } from "./canonical.js";
 import {
   DatabaseStateInvalidError,
@@ -310,6 +307,19 @@ import {
   RepositoryValidationError,
   SessionBusyError,
 } from "./errors.js";
+import {
+  readStoredIdempotency,
+  writeStoredIdempotency,
+} from "./kernel_idempotency.js";
+import {
+  requireUuidV4 as requireId,
+  requireIdempotencyKey as requireKey,
+  truncateCodePoints,
+} from "./kernel_validation.js";
+import { appendEventInTx } from "./run_events.js";
+
+export { appendEventInTx, type RunEventAppender } from "./run_events.js";
+
 import {
   abnormalExitHandoff as handoffAbnormalExit,
   buildHandoffSpec as handoffBuildSpec,
@@ -487,14 +497,7 @@ export interface RunRow {
   memoryStatus: RunMemoryStatus | null;
 }
 
-export interface StoredIdempotencyRecord {
-  scope: string;
-  key: string;
-  requestHash: string;
-  responseStatus: number;
-  responseBody: unknown;
-  createdAt: number;
-}
+export type { StoredIdempotencyRecord } from "./kernel_idempotency.js";
 
 export interface AcceptedResponse<T> {
   status: number;
@@ -964,41 +967,11 @@ function parseStoredModelUsage(usageJson: string): {
   return { inputTokens, outputTokens };
 }
 
-function requireKey(key: unknown): string {
-  if (!isUuidV4(key)) {
-    throw new RepositoryValidationError("Idempotency-Key must be a UUID v4");
-  }
-  // Canonical form: lowercase. isUuidV4 accepts mixed case, so without this
-  // the same logical key in different cases would store/lookup distinct rows.
-  return key.toLowerCase();
-}
-
-function requireId(id: unknown, what: string): string {
-  if (!isUuidV4(id)) {
-    throw new RepositoryValidationError(`${what} must be a UUID v4`);
-  }
-  return id;
-}
-
 /**
- * C19: exported so the Action execution boundary service reuses the exact
- * same atomic transaction helper (same BEGIN IMMEDIATE semantics).
+ * C19: legacy export retained for repository callers; the shared
+ * implementation lives in canonical.ts.
  */
-export function withImmediate<T>(db: Database.Database, fn: () => T): T {
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    const out = fn();
-    db.exec("COMMIT");
-    return out;
-  } catch (error) {
-    try {
-      db.exec("ROLLBACK");
-    } catch {
-      // Best effort: the original error carries the failure.
-    }
-    throw error;
-  }
-}
+export const withImmediate = withImmediateTx;
 
 /** Validate fixed numeric maintenance counts (rejects text/shape drift). */
 function parseMaintenanceCounts(
@@ -1238,113 +1211,6 @@ function readRun(db: Database.Database, runId: string): RawRun | null {
 }
 
 /**
- * C19: exported for the concrete Action execution boundary service
- * (`action_executions.ts`), which is in-repo-only. The shared signature and
- * SEMANTICS keep a single guarded event allocator across domain modules.
- */
-export type RunEventAppender = (
-  db: Database.Database,
-  runId: string,
-  expectedPrevSeq: number,
-  type: M0RunEventType | LatestRunEventType,
-  payload: unknown,
-  now: number,
-) => number;
-
-export const appendEventInTx: RunEventAppender = function appendEventInTx(
-  db: Database.Database,
-  runId: string,
-  expectedPrevSeq: number,
-  type: M0RunEventType | LatestRunEventType,
-  payload: unknown,
-  now: number,
-): number {
-  // Latest (M1) registry: exact M0 nine plus `reference.presented`.
-  // M0 callers keep passing M0 types unchanged; they validate here too.
-  const validType = parseOrValidation(
-    () => LatestRunEventTypeSchema.parse(type),
-    "run event type",
-  );
-  const validPayload = parseOrValidation(
-    () => parseRunEventPayload(validType, payload),
-    `run event payload for ${validType}`,
-  );
-  const next = expectedPrevSeq + 1;
-  // Guarded atomic increment: caller cannot assign an arbitrary next seq.
-  // The UPDATE + INSERT commit in the caller's transaction; a stale
-  // expectedPrevSeq (or a concurrent bump) rolls the whole transition back.
-  const moved = db
-    .prepare("UPDATE runs SET event_seq = ? WHERE id = ? AND event_seq = ?")
-    .run(next, runId, expectedPrevSeq);
-  if (moved.changes !== 1) {
-    throw new KernelStorageError(
-      "kernel_concurrent_conflict",
-      "concurrent event append conflict; retry the transition",
-    );
-  }
-  db.prepare(
-    "INSERT INTO run_events (run_id, seq, schema_version, type, payload, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-  ).run(
-    runId,
-    next,
-    RUN_EVENT_SCHEMA_VERSION,
-    validType,
-    JSON.stringify(validPayload),
-    now,
-  );
-  return next;
-};
-
-function toStoredResponse(
-  db: Database.Database,
-  scope: string,
-  key: string,
-): StoredIdempotencyRecord | null {
-  const row = db
-    .prepare(
-      "SELECT scope, key, request_hash, response_status, response_body, created_at FROM api_idempotency WHERE scope = ? AND key = ?",
-    )
-    .get(scope, key) as
-    | {
-        scope: string;
-        key: string;
-        request_hash: string;
-        response_status: number;
-        response_body: string;
-        created_at: number;
-      }
-    | undefined;
-  if (row === undefined) {
-    return null;
-  }
-  return {
-    scope: row.scope,
-    key: row.key,
-    requestHash: row.request_hash,
-    responseStatus: row.response_status,
-    responseBody: parseOrValidation(
-      () => JSON.parse(row.response_body),
-      "stored idempotency body",
-    ),
-    createdAt: row.created_at,
-  };
-}
-
-function storeIdempotentResponse(
-  db: Database.Database,
-  scope: string,
-  key: string,
-  hash: string,
-  status: number,
-  body: unknown,
-  now: number,
-): void {
-  db.prepare(
-    "INSERT INTO api_idempotency (scope, key, request_hash, response_status, response_body, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-  ).run(scope, key, hash, status, JSON.stringify(body), now);
-}
-
-/**
  * AV autonomy activity gate: `autonomy_activity` exists only on schema
  * version >= 11 (migration 0011). Pre-11 databases (legit old migration
  * fixtures at versions <= 10) skip the activity write so normal chat keeps
@@ -1553,8 +1419,8 @@ export function createKernelRepository(
       IDEMPOTENCY_OPERATIONS.createSession.schemaVersion,
       {},
     );
-    return withImmediate(db, () => {
-      const existing = toStoredResponse(db, scope, key);
+    return withImmediateTx(db, () => {
+      const existing = readStoredIdempotency(db, scope, key);
       if (existing !== null) {
         if (existing.requestHash !== hash) {
           throw new IdempotencyConflictError(scope);
@@ -1579,7 +1445,7 @@ export function createKernelRepository(
           CreateSessionResponseSchema.parse({ sessionId: id, createdAt: now }),
         "create-session response",
       );
-      storeIdempotentResponse(db, scope, key, hash, 201, body, now);
+      writeStoredIdempotency(db, scope, key, hash, 201, body, now);
       return { status: 201, body, replayed: false };
     });
   }
@@ -1632,8 +1498,8 @@ export function createKernelRepository(
         timeZone: options.timeZone ?? "UTC",
       },
     );
-    return withImmediate(db, () => {
-      const existing = toStoredResponse(db, scope, key);
+    return withImmediateTx(db, () => {
+      const existing = readStoredIdempotency(db, scope, key);
       if (existing !== null) {
         if (existing.requestHash !== hash) {
           throw new IdempotencyConflictError(scope);
@@ -1741,7 +1607,7 @@ export function createKernelRepository(
       if (shouldRecordAutonomyActivity(db)) {
         recordUserActivityInTx(db, session, now);
       }
-      storeIdempotentResponse(db, scope, key, hash, 202, body, now);
+      writeStoredIdempotency(db, scope, key, hash, 202, body, now);
       return { status: 202, body, replayed: false };
     });
   }
@@ -1774,7 +1640,7 @@ export function createKernelRepository(
       IDEMPOTENCY_OPERATIONS.postRetry.schemaVersion,
       { sessionId: session, turnId: turn, strategy, selectOnSuccess },
     );
-    return withImmediate(db, () => {
+    return withImmediateTx(db, () => {
       // Ownership first: session/turn binding is verified BEFORE any
       // idempotency lookup so a foreign key can never replay (or probe)
       // another session's stored response.
@@ -1809,7 +1675,7 @@ export function createKernelRepository(
         () => FrozenContextSchema.parse(JSON.parse(turnRow.frozen_context)),
         "retry turn frozen_context",
       );
-      const existing = toStoredResponse(db, scope, key);
+      const existing = readStoredIdempotency(db, scope, key);
       if (existing !== null) {
         if (existing.requestHash !== hash) {
           throw new IdempotencyConflictError(scope);
@@ -1888,7 +1754,7 @@ export function createKernelRepository(
       if (shouldRecordAutonomyActivity(db)) {
         recordUserActivityInTx(db, session, now);
       }
-      storeIdempotentResponse(db, scope, key, hash, 202, body, now);
+      writeStoredIdempotency(db, scope, key, hash, 202, body, now);
       return { status: 202, body, replayed: false };
     });
   }
@@ -1924,7 +1790,7 @@ export function createKernelRepository(
       }
       return { applied: pickup.applied, run: parseRunRow(picked) };
     }
-    return withImmediate(db, () => {
+    return withImmediateTx(db, () => {
       const row = readRun(db, id);
       if (row === null) {
         throw new RepositoryNotFoundError(`run ${id} not found`);
@@ -1970,11 +1836,11 @@ export function createKernelRepository(
     const valid = parseOrValidation(() => parseRunResult(result), "run result");
     // C17: a staged proposal is committed INSIDE the same successful CAS
     // transaction, BEFORE the terminal transition/event. commitStaged never
-    // persists on its own: any failure throws out of withImmediate and rolls
+    // persists on its own: any failure throws out of withImmediateTx and rolls
     // back the whole completion, preserving the staged entry until a retry
     // (or a failure/cancel cleaning it) — clear only after the outer commit.
     let committedProposal: CommittedProposal | null = null;
-    const outcome = withImmediate(db, () => {
+    const outcome = withImmediateTx(db, () => {
       const row = readRun(db, id);
       if (row === null) {
         throw new RepositoryNotFoundError(`run ${id} not found`);
@@ -2055,7 +1921,7 @@ export function createKernelRepository(
       () => parseRunErrorCode(errorCode),
       "run error_code",
     );
-    const outcome = withImmediate(db, () => {
+    const outcome = withImmediateTx(db, () => {
       const row = readRun(db, id);
       if (row === null) {
         throw new RepositoryNotFoundError(`run ${id} not found`);
@@ -2130,7 +1996,7 @@ export function createKernelRepository(
       );
       return { status: outcome.runStatus, run: getRun(dispatchId) };
     }
-    const outcome = withImmediate(db, () => {
+    const outcome = withImmediateTx(db, () => {
       const row = requireOwnedRun(sessionId, runId);
       if (isTerminalStatus(row.status as RunStatus)) {
         return { status: row.status, run: parseRunRow(row) };
@@ -2204,7 +2070,7 @@ export function createKernelRepository(
   ): { applied: boolean; run: RunRow } {
     const id = requireId(runId, "runId");
     const now = nowMs(options.now);
-    const outcome = withImmediate(db, () => {
+    const outcome = withImmediateTx(db, () => {
       const row = readRun(db, id);
       if (row === null) {
         throw new RepositoryNotFoundError(`run ${id} not found`);
@@ -2248,7 +2114,7 @@ export function createKernelRepository(
     // throws before the generic sweep opens its transaction, so nothing is
     // swept and no Action execution is left dangling.
     actionCancelService().validateAndRecoverActionRuns(cause, now);
-    return withImmediate(db, () => {
+    return withImmediateTx(db, () => {
       const running = db
         .prepare(
           `SELECT * FROM runs WHERE status = 'running' AND strategy <> 'm5-action' ORDER BY created_at ASC`,
@@ -2340,7 +2206,7 @@ export function createKernelRepository(
       );
       return { applied: outcome.applied, status: outcome.runStatus };
     }
-    const outcome = withImmediate(db, () => {
+    const outcome = withImmediateTx(db, () => {
       const current = readRun(db, id);
       if (current === null) {
         throw new RepositoryNotFoundError(`run ${id} not found`);
@@ -2385,7 +2251,7 @@ export function createKernelRepository(
         "appendToolEvent accepts only tool.requested/tool.completed",
       );
     }
-    return withImmediate(db, () => {
+    return withImmediateTx(db, () => {
       const row = readRun(db, id);
       if (row === null) {
         throw new RepositoryNotFoundError(`run ${id} not found`);
@@ -2973,7 +2839,7 @@ export function createKernelRepository(
         "duplicate reference id in context items",
       );
     }
-    return withImmediate(db, () => {
+    return withImmediateTx(db, () => {
       if (readSession(db, session) === null) {
         throw new RepositoryNotFoundError(`session ${session} not found`);
       }
@@ -3040,7 +2906,7 @@ export function createKernelRepository(
     backfilled: number;
   } {
     const now = nowMs(options.now);
-    return withImmediate(db, () => {
+    return withImmediateTx(db, () => {
       const before = (
         db
           .prepare("SELECT COUNT(*) AS n FROM session_reference_context")
@@ -3252,7 +3118,7 @@ export function createKernelRepository(
         }),
       "companion message turn input",
     );
-    return withImmediate(db, () => {
+    return withImmediateTx(db, () => {
       if (readSession(db, session) === null) {
         throw new RepositoryNotFoundError(`session ${session} not found`);
       }
@@ -3405,7 +3271,7 @@ export function createKernelRepository(
       if (typeof value !== "string") return null;
       const text = value.replace(/\s+/g, " ").trim();
       if (text.length === 0) return null;
-      return Array.from(text).slice(0, max).join("");
+      return truncateCodePoints(text, max);
     };
     const sessions = rows.map((row) => {
       const title = previewText(row.title, 40) ?? "新しい会話";
@@ -3563,7 +3429,7 @@ export function createKernelRepository(
       | DecisionOk<ProposalApprove202Response>
       | DecisionConflict
       | DecisionBusy;
-    const outcome: ApproveOutcome = withImmediate(db, () => {
+    const outcome: ApproveOutcome = withImmediateTx(db, () => {
       if (readSession(db, session) === null) {
         throw new RepositoryNotFoundError(`session ${session} not found`);
       }
@@ -3576,7 +3442,7 @@ export function createKernelRepository(
       }
       // Keyed idempotency BEFORE any state check; the stored body must also
       // carry THIS proposal (owner drift is a key misuse, not a replay).
-      const existing = toStoredResponse(db, scope, key);
+      const existing = readStoredIdempotency(db, scope, key);
       if (existing !== null) {
         if (existing.requestHash !== hash) {
           throw new IdempotencyConflictError(scope);
@@ -3723,7 +3589,7 @@ export function createKernelRepository(
           }),
         "approve response",
       );
-      storeIdempotentResponse(db, scope, key, hash, 202, body, now);
+      writeStoredIdempotency(db, scope, key, hash, 202, body, now);
       return { kind: "ok", status: 202, body, replayed: false };
     });
     // Post-commit mapping so conflict-time state changes (the safe expired
@@ -3764,7 +3630,7 @@ export function createKernelRepository(
       "reject request",
     );
     type RejectOutcome = DecisionOk<ProposalRejectResponse> | DecisionConflict;
-    const outcome: RejectOutcome = withImmediate(db, () => {
+    const outcome: RejectOutcome = withImmediateTx(db, () => {
       if (readSession(db, session) === null) {
         throw new RepositoryNotFoundError(`session ${session} not found`);
       }
@@ -3884,7 +3750,7 @@ export function createKernelRepository(
       "idempotency scope",
     );
     const validKey = requireKey(key);
-    const existing = toStoredResponse(db, validScope, validKey);
+    const existing = readStoredIdempotency(db, validScope, validKey);
     if (existing === null) {
       return { found: false, code: "resend_required" };
     }
@@ -4180,7 +4046,7 @@ export function createKernelRepository(
         "appendModelStepEvent accepts only model.step.started/model.step.completed/model.step.failed",
       );
     }
-    return withImmediate(db, () => {
+    return withImmediateTx(db, () => {
       const row = readRun(db, id);
       if (row === null) {
         throw new RepositoryNotFoundError(`run ${id} not found`);
@@ -4301,7 +4167,7 @@ export function createKernelRepository(
       };
       usageJson = JSON.stringify(usage);
     }
-    return withImmediate(db, () => {
+    return withImmediateTx(db, () => {
       const run = readRun(db, id);
       if (run === null) {
         throw new RepositoryNotFoundError(`run ${id} not found`);
@@ -4510,7 +4376,7 @@ export function createKernelRepository(
       throw new RepositoryValidationError("exposure must be snippet|full");
     }
     const now = nowMs(options.now);
-    return withImmediate(db, () => {
+    return withImmediateTx(db, () => {
       const runRow = readRun(db, run);
       if (runRow === null || runRow.session_id !== session) {
         throw new RepositoryNotFoundError(
@@ -4738,7 +4604,7 @@ export function createKernelRepository(
         ? null
         : requireMemoryToken(options.eventId, "eventId");
     const now = nowMs(options.now);
-    return withImmediate(db, () => {
+    return withImmediateTx(db, () => {
       const existing = db
         .prepare("SELECT * FROM memory_outbox WHERE idempotency_key = ?")
         .get(key) as RawMemoryJob | undefined;
@@ -4791,7 +4657,7 @@ export function createKernelRepository(
 
   function ackMemoryJob(id: string, options: TransitionOptions = {}): void {
     const now = nowMs(options.now);
-    withImmediate(db, () => {
+    withImmediateTx(db, () => {
       const moved = db
         .prepare(
           "UPDATE memory_outbox SET status = 'acked', updated_at = ? WHERE id = ? AND status = 'pending'",
@@ -4826,7 +4692,7 @@ export function createKernelRepository(
       throw new RepositoryValidationError("maxAttempts must be >= 1");
     }
     const now = nowMs(options.now);
-    return withImmediate(db, () => {
+    return withImmediateTx(db, () => {
       const row = db
         .prepare("SELECT * FROM memory_outbox WHERE id = ?")
         .get(requireId(id, "id")) as RawMemoryJob | undefined;
@@ -4933,7 +4799,7 @@ export function createKernelRepository(
     const counts = parseMaintenanceCounts(input.op, input.counts);
     const createdAt = finishedAt;
     const id = generateId();
-    return withImmediate(db, () => {
+    return withImmediateTx(db, () => {
       db.prepare(
         "INSERT INTO memory_maintenance_runs (id, op, scope, started_at, finished_at, ok, error_code, counts_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
       ).run(
@@ -5085,7 +4951,7 @@ export function createKernelRepository(
     if (
       typeof exposure.snippet !== "string" ||
       exposure.snippet.length < 1 ||
-      Array.from(exposure.snippet).length > 512
+      countCodePoints(exposure.snippet) > 512
     ) {
       throw new RepositoryValidationError("snippet must be 1..512 code points");
     }
@@ -5187,7 +5053,7 @@ export function createKernelRepository(
     const sessionId = requireId(grant.sessionId, "sessionId");
     const scope = requireMemoryScope(grant.scope);
     const now = nowMs(options.now);
-    withImmediate(db, () => {
+    withImmediateTx(db, () => {
       const exposure = db
         .prepare(
           "SELECT scope, revision FROM memory_exposures WHERE recall_id = ? AND record_id = ? AND run_id = ? AND citation = ?",
@@ -5306,7 +5172,7 @@ export function createKernelRepository(
     if (
       typeof input.query !== "string" ||
       input.query.length < 1 ||
-      Array.from(input.query).length > 500
+      countCodePoints(input.query) > 500
     ) {
       throw new RepositoryValidationError("query must be 1..500 code points");
     }
@@ -5314,7 +5180,7 @@ export function createKernelRepository(
       throw new RepositoryValidationError("items must be 0..8 entries");
     }
     const now = nowMs(options.now);
-    withImmediate(db, () => {
+    withImmediateTx(db, () => {
       db.prepare(
         "INSERT OR IGNORE INTO memory_searches (search_id, session_id, run_id, scope, query, created_at) VALUES (?, ?, ?, ?, ?, ?)",
       ).run(searchId, sessionId, runId, scope, input.query, now);
@@ -5329,7 +5195,7 @@ export function createKernelRepository(
         if (
           typeof item.snippet !== "string" ||
           item.snippet.length < 1 ||
-          Array.from(item.snippet).length > 512
+          countCodePoints(item.snippet) > 512
         ) {
           throw new RepositoryValidationError(
             "snippet must be 1..512 code points",
@@ -5476,7 +5342,7 @@ export function createKernelRepository(
     const runId = input.runId === null ? null : requireId(input.runId, "runId");
     const scope = requireMemoryScope(input.scope);
     const now = nowMs(options.now);
-    return withImmediate(db, () => {
+    return withImmediateTx(db, () => {
       const existing = db
         .prepare(
           "SELECT search_id FROM memory_graph_searches WHERE session_id = ? AND scope = ?",
@@ -5532,7 +5398,7 @@ export function createKernelRepository(
       throw new RepositoryValidationError("items must be 0..500 entries");
     }
     const now = nowMs(options.now);
-    return withImmediate(db, () => {
+    return withImmediateTx(db, () => {
       const header = db
         .prepare("SELECT search_id FROM memory_searches WHERE search_id = ?")
         .get(searchId) as { search_id: string } | undefined;
@@ -5576,7 +5442,7 @@ export function createKernelRepository(
         if (
           typeof item.snippet !== "string" ||
           item.snippet.length < 1 ||
-          Array.from(item.snippet).length > 512
+          countCodePoints(item.snippet) > 512
         ) {
           throw new RepositoryValidationError(
             "graph node label must be 1..512 code points",
@@ -5683,7 +5549,7 @@ export function createKernelRepository(
       throw new RepositoryValidationError("requestHash must be non-empty");
     }
     const now = nowMs(options.now);
-    return withImmediate(db, () => {
+    return withImmediateTx(db, () => {
       const existing = db
         .prepare("SELECT * FROM memory_operations WHERE idempotency_key = ?")
         .get(key) as
@@ -5813,7 +5679,7 @@ export function createKernelRepository(
       throw new RepositoryValidationError("operation status is invalid");
     }
     const now = nowMs(options.now);
-    withImmediate(db, () => {
+    withImmediateTx(db, () => {
       const moved = db
         .prepare(
           "UPDATE memory_operations SET status = ?, updated_at = ? WHERE id = ?",
@@ -5843,7 +5709,7 @@ export function createKernelRepository(
     options: TransitionOptions = {},
   ): void {
     const now = nowMs(options.now);
-    withImmediate(db, () => {
+    withImmediateTx(db, () => {
       const moved = db
         .prepare(
           "UPDATE memory_operations SET job_id = ?, updated_at = ? WHERE id = ?",
@@ -5933,7 +5799,7 @@ export function createKernelRepository(
       throw new RepositoryValidationError("requestHash must be non-empty");
     }
     const now = nowMs(options.now);
-    return withImmediate(db, () => {
+    return withImmediateTx(db, () => {
       const existingOp = db
         .prepare("SELECT * FROM memory_operations WHERE idempotency_key = ?")
         .get(opKey) as
@@ -6085,7 +5951,7 @@ export function createKernelRepository(
       input.turnId === undefined ? null : requireId(input.turnId, "turnId");
     const clientKey = requireKey(input.clientKey);
     const now = nowMs(options.now);
-    return withImmediate(db, () => {
+    return withImmediateTx(db, () => {
       const existing = db
         .prepare("SELECT * FROM memory_outbox WHERE idempotency_key = ?")
         .get(correctKey) as RawMemoryJob | undefined;
@@ -6161,7 +6027,7 @@ export function createKernelRepository(
       throw new RepositoryValidationError("maxAttempts must be >= 1");
     }
     const now = nowMs(options.now);
-    return withImmediate(db, () => {
+    return withImmediateTx(db, () => {
       const row = db
         .prepare("SELECT * FROM memory_outbox WHERE id = ?")
         .get(requireId(id, "id")) as RawMemoryJob | undefined;
@@ -6200,7 +6066,7 @@ export function createKernelRepository(
     options: TransitionOptions = {},
   ): void {
     const now = nowMs(options.now);
-    withImmediate(db, () => {
+    withImmediateTx(db, () => {
       const moved = db
         .prepare(
           "UPDATE memory_outbox SET status = 'acked', updated_at = ? WHERE id = ? AND status = 'pending'",

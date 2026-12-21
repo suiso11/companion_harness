@@ -38,8 +38,8 @@ import {
 } from "@companion/contracts";
 import type Database from "better-sqlite3";
 import { ToolError, type ToolRegistration } from "./broker.js";
-import { isUuidV4 } from "./canonical.js";
 import { RepositoryValidationError } from "./errors.js";
+import { requireUuidV4 } from "./kernel_validation.js";
 import type { ReferenceManager, WebResultHit } from "./reference_manager.js";
 import type { KernelRepository, MemoryExposureRow } from "./repository.js";
 
@@ -74,11 +74,7 @@ export function createWebSearchRegistration(options: {
   readonly clock?: { now(): number };
 }): ToolRegistration {
   const { db, repo, referenceManager, connectorInstanceId } = options;
-  if (!isUuidV4(connectorInstanceId)) {
-    throw new RepositoryValidationError(
-      "connectorInstanceId must be a UUID v4",
-    );
-  }
+  requireUuidV4(connectorInstanceId, "connectorInstanceId");
   const row = db
     .prepare("SELECT kind FROM connector_instances WHERE id = ?")
     .get(connectorInstanceId) as { kind: string } | undefined;

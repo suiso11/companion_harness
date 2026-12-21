@@ -51,8 +51,8 @@ import type Database from "better-sqlite3";
 import {
   generateId,
   IDEMPOTENCY_OPERATIONS,
-  isUuidV4,
   requestHash,
+  withImmediateTx,
 } from "./canonical.js";
 import {
   IdempotencyConflictError,
@@ -60,6 +60,15 @@ import {
   RepositoryNotFoundError,
   RepositoryValidationError,
 } from "./errors.js";
+import {
+  readStoredIdempotency,
+  writeStoredIdempotency,
+} from "./kernel_idempotency.js";
+import { withSavepointTx } from "./kernel_tx.js";
+import {
+  requireUuidV4 as requireId,
+  requireIdempotencyKey as requireKey,
+} from "./kernel_validation.js";
 
 /** CAS version mismatch on a hypothesis mutation (409). */
 export class LearningVersionConflictError extends KernelStorageError {
@@ -111,97 +120,11 @@ function parseOrValidation<T>(fn: () => T, what: string): T {
   }
 }
 
-function requireKey(key: unknown): string {
-  if (!isUuidV4(key)) {
-    throw new RepositoryValidationError("Idempotency-Key must be a UUID v4");
-  }
-  return (key as string).toLowerCase();
-}
-
-function requireId(id: unknown, what: string): string {
-  if (!isUuidV4(id)) {
-    throw new RepositoryValidationError(`${what} must be a UUID v4`);
-  }
-  return id as string;
-}
-
 function withImmediate<T>(db: Database.Database, fn: () => T): T {
   if (db.inTransaction) {
-    db.exec("SAVEPOINT av_learning_nested_tx");
-    try {
-      const out = fn();
-      db.exec("RELEASE av_learning_nested_tx");
-      return out;
-    } catch (error) {
-      try {
-        db.exec("ROLLBACK TO av_learning_nested_tx");
-      } catch {
-        // Best effort: the original error carries the failure.
-      }
-      try {
-        db.exec("RELEASE av_learning_nested_tx");
-      } catch {
-        // Best effort: the original error carries the failure.
-      }
-      throw error;
-    }
+    return withSavepointTx(db, "av_learning_nested_tx", fn);
   }
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    const out = fn();
-    db.exec("COMMIT");
-    return out;
-  } catch (error) {
-    try {
-      db.exec("ROLLBACK");
-    } catch {
-      // Best effort: the original error carries the failure.
-    }
-    throw error;
-  }
-}
-
-function toStoredResponse(
-  db: Database.Database,
-  scope: string,
-  key: string,
-): {
-  requestHash: string;
-  responseStatus: number;
-  responseBody: unknown;
-} | null {
-  const row = db
-    .prepare(
-      "SELECT request_hash, response_status, response_body FROM api_idempotency WHERE scope = ? AND key = ?",
-    )
-    .get(scope, key) as
-    | { request_hash: string; response_status: number; response_body: string }
-    | undefined;
-  if (row === undefined) {
-    return null;
-  }
-  return {
-    requestHash: row.request_hash,
-    responseStatus: row.response_status,
-    responseBody: parseOrValidation(
-      () => JSON.parse(row.response_body),
-      "stored idempotency body",
-    ),
-  };
-}
-
-function storeIdempotentResponse(
-  db: Database.Database,
-  scope: string,
-  key: string,
-  hash: string,
-  status: number,
-  body: unknown,
-  now: number,
-): void {
-  db.prepare(
-    "INSERT INTO api_idempotency (scope, key, request_hash, response_status, response_body, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-  ).run(scope, key, hash, status, JSON.stringify(body), now);
+  return withImmediateTx(db, fn);
 }
 
 function requireSession(db: Database.Database, sessionId: string): void {
@@ -456,7 +379,7 @@ export function createHypothesis(
     },
   );
   return withImmediate(db, () => {
-    const existing = toStoredResponse(db, scope, key);
+    const existing = readStoredIdempotency(db, scope, key);
     if (existing !== null) {
       if (existing.requestHash !== hash) {
         throw new IdempotencyConflictError(scope);
@@ -483,7 +406,7 @@ export function createHypothesis(
       refutes: 0,
       neutral: 0,
     });
-    storeIdempotentResponse(db, scope, key, hash, 201, body, now);
+    writeStoredIdempotency(db, scope, key, hash, 201, body, now);
     return { status: 201, body, replayed: false };
   });
 }
@@ -529,7 +452,7 @@ export function stageHypothesisFromModel(
     },
   );
   return withImmediate(db, () => {
-    const existing = toStoredResponse(db, scope, key);
+    const existing = readStoredIdempotency(db, scope, key);
     if (existing !== null) {
       if (existing.requestHash !== hash) {
         throw new IdempotencyConflictError(scope);
@@ -574,7 +497,7 @@ export function stageHypothesisFromModel(
       refutes: 0,
       neutral: 0,
     });
-    storeIdempotentResponse(db, scope, key, hash, 201, body, now);
+    writeStoredIdempotency(db, scope, key, hash, 201, body, now);
     return { status: 201, body, replayed: false };
   });
 }
@@ -919,7 +842,7 @@ export function transitionHypothesis(
   });
   const scope = `learning:${hypothesis}:transition:${transition}`;
   return withImmediate(db, () => {
-    const existing = toStoredResponse(db, scope, key);
+    const existing = readStoredIdempotency(db, scope, key);
     if (existing !== null) {
       if (existing.requestHash !== hash) {
         throw new IdempotencyConflictError(scope);
@@ -994,7 +917,7 @@ export function transitionHypothesis(
       throw new RepositoryNotFoundError(`hypothesis ${row.id} not found`);
     }
     const body = toHypothesisView(current, readEvidenceCounts(db, row.id));
-    storeIdempotentResponse(db, scope, key, hash, 200, body, now);
+    writeStoredIdempotency(db, scope, key, hash, 200, body, now);
     return { status: 200, body, replayed: false };
   });
 }
@@ -1028,7 +951,7 @@ function decideStagedHypothesis(
   });
   const scope = `learning:${hypothesis}:decide:${decision}`;
   return withImmediate(db, () => {
-    const existing = toStoredResponse(db, scope, key);
+    const existing = readStoredIdempotency(db, scope, key);
     if (existing !== null) {
       if (existing.requestHash !== hash) {
         throw new IdempotencyConflictError(scope);
@@ -1110,7 +1033,7 @@ function decideStagedHypothesis(
       throw new RepositoryNotFoundError(`hypothesis ${row.id} not found`);
     }
     const body = toHypothesisView(current, readEvidenceCounts(db, row.id));
-    storeIdempotentResponse(db, scope, key, hash, 200, body, now);
+    writeStoredIdempotency(db, scope, key, hash, 200, body, now);
     return { status: 200, body, replayed: false };
   });
 }
@@ -1328,7 +1251,7 @@ export function attachEvidence(
   });
   const scope = `learning:${hypothesis}:evidence`;
   return withImmediate(db, () => {
-    const existing = toStoredResponse(db, scope, key);
+    const existing = readStoredIdempotency(db, scope, key);
     if (existing !== null) {
       if (existing.requestHash !== hash) {
         throw new IdempotencyConflictError(scope);
@@ -1399,7 +1322,7 @@ export function attachEvidence(
         }),
       "evidence body",
     );
-    storeIdempotentResponse(db, scope, key, hash, 201, body, now);
+    writeStoredIdempotency(db, scope, key, hash, 201, body, now);
     return { status: 201, body, replayed: false };
   });
 }

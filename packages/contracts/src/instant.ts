@@ -62,7 +62,7 @@ export function daysInStrictMonth(year: number, month: number): number {
  * not a leap year, so `0000-02-29` would be rolled to March 1 before the
  * year was corrected.
  */
-function strictUtcMs(
+export function strictUtcMs(
   year: number,
   month: number,
   day: number,

@@ -804,7 +804,7 @@ describe("companion-deploy.sh trial-operator ordering", () => {
     expect(block).toContain("BUILD_OK=0");
     expect(block).toMatch(/rebuild FAILED[\s\S]*?fail closed/);
     expect(block).toContain("disable-trial-env.mjs");
-    expect(block).toContain('TRIAL_ENV_TMP="${TRIAL_ENV_FILE}.tmp-$$"');
+    expect(block).toContain(`TRIAL_ENV_TMP="\${TRIAL_ENV_FILE}.tmp-$$"`);
     expect(block).toMatch(
       /printf '%s\\n' "\$DISABLED_ENV_LINE" > "\$TRIAL_ENV_TMP"/,
     );

@@ -18,6 +18,13 @@ import {
   RunEngine,
 } from "@companion/kernel";
 import { describe, expect, it } from "vitest";
+import {
+  applyRunEvent,
+  effectiveCursor,
+  INITIAL_RUN_VIEW,
+  isCorruptCursor,
+  runResultToAnswerParts,
+} from "../../web/src/lib/reducer.js";
 import { type CreatedServerApp, createApp } from "../src/app.js";
 import { loadServerConfig } from "../src/config.js";
 import { createCollectingLogger } from "../src/logger.js";
@@ -28,13 +35,6 @@ import {
   SSE_HEARTBEAT_CHUNK,
 } from "../src/sse.js";
 import { STRICT_CSP, shellHasNoInlineScript } from "../src/ui/page.js";
-import {
-  applyRunEvent,
-  effectiveCursor,
-  INITIAL_RUN_VIEW,
-  isCorruptCursor,
-  runResultToAnswerParts,
-} from "../src/ui/reducer.js";
 
 interface Fixture extends CreatedServerApp {
   repo: KernelRepository;
@@ -42,7 +42,6 @@ interface Fixture extends CreatedServerApp {
 }
 
 async function makeApp(assets?: {
-  clientJs?: string;
   clientCss?: string;
   svelteJs?: string;
   svelteCss?: string;
@@ -102,8 +101,8 @@ describe("M3 SSR shell + CSP + assets", () => {
   it("serves GET / with the strict CSP and no inline script", async () => {
     const f = await makeApp();
     try {
-      // PR-1 cutover: `/` serves the Svelte chat shell (self-hosted bundle,
-      // strict CSP, no inline script); the vanilla shell lives at `/legacy`.
+      // PR-6: `/` serves only the Svelte chat shell (self-hosted bundle,
+      // strict CSP, no inline script); retired legacy routes are 404.
       const res = await f.app.request("/", { headers: headers() });
       expect(res.status).toBe(200);
       expect(res.headers.get("content-security-policy")).toBe(STRICT_CSP);
@@ -115,11 +114,11 @@ describe("M3 SSR shell + CSP + assets", () => {
       expect(shellHasNoInlineScript(html)).toBe(true);
       expect(html.toLowerCase()).not.toContain("innerhtml");
       const legacy = await f.app.request("/legacy", { headers: headers() });
-      expect(legacy.status).toBe(200);
-      expect(legacy.headers.get("content-security-policy")).toBe(STRICT_CSP);
-      const legacyHtml = await legacy.text();
-      expect(legacyHtml).toContain('src="/assets/client.js"');
-      expect(shellHasNoInlineScript(legacyHtml)).toBe(true);
+      expect(legacy.status).toBe(404);
+      const legacyClient = await f.app.request("/assets/client.js", {
+        headers: headers(),
+      });
+      expect(legacyClient.status).toBe(404);
     } finally {
       f.close();
     }
@@ -174,18 +173,11 @@ describe("M3 SSR shell + CSP + assets", () => {
 
   it("serves injected bundle assets and 404s when unbuilt", async () => {
     const built = await makeApp({
-      clientJs: "console.log(1)",
       clientCss: "body{}",
       svelteJs: "console.log(2)",
       svelteCss: "body{}",
     });
     try {
-      const js = await built.app.request("/assets/client.js", {
-        headers: headers(),
-      });
-      expect(js.status).toBe(200);
-      expect(js.headers.get("content-type")).toContain("javascript");
-      expect(await js.text()).toBe("console.log(1)");
       const css = await built.app.request("/assets/client.css", {
         headers: headers(),
       });
@@ -227,7 +219,7 @@ describe("M3 SSR shell + CSP + assets", () => {
     });
     try {
       // The dynamic `/assets/:chunk` route must not shadow the fixed-name
-      // stylesheet (used by the legacy shell AND the remote login form).
+      // stylesheet (used by the remote login form).
       const css = await built.app.request("/assets/client.css", {
         headers: headers(),
       });
@@ -777,23 +769,34 @@ describe("M3 client reducer contract", () => {
     expect(terminal.state.stopVisible).toBe(false);
     expect(terminal.state.retryVisible).toBe(false);
   });
+});
 
-  it("SSR shell exposes the composer live-region for cancel notices", async () => {
-    // Regression for HEAD page.ts fix: the client renders cancel notices
-    // into #composer-notice (aria-live polite); without that node the
-    //「停止しました」/「停止できませんでした」notice has no target.
-    // PR-1: the interactive composer now renders client-side from the
-    // Svelte bundle; the vanilla shell at `/legacy` keeps the SSR node.
-    const f = await makeApp();
-    try {
-      const res = await f.app.request("/legacy", { headers: headers() });
-      expect(res.status).toBe(200);
-      const html = await res.text();
-      expect(html).toContain('id="composer-notice"');
-      expect(html).toContain("aria-live");
-    } finally {
-      f.close();
-    }
+describe("M3 SSR shell guard", () => {
+  it("accepts only the Svelte module script and rejects other scripts/inline handlers", () => {
+    expect(
+      shellHasNoInlineScript(
+        '<script type="module" src="/assets/svelte-app.js"></script>',
+      ),
+    ).toBe(true);
+    expect(shellHasNoInlineScript("<script>alert(1)</script>")).toBe(false);
+    expect(shellHasNoInlineScript('<script src="/other.js"></script>')).toBe(
+      false,
+    );
+    expect(
+      shellHasNoInlineScript(
+        '<script type="module" src="/assets/svelte-app.js"></script><script src="/other.js"></script>',
+      ),
+    ).toBe(false);
+    expect(
+      shellHasNoInlineScript(
+        '<script type="module" src="/assets/svelte-app.js" onload="x()"></script>',
+      ),
+    ).toBe(false);
+    expect(
+      shellHasNoInlineScript(
+        '<button onclick="x()">x</button><script type="module" src="/assets/svelte-app.js"></script>',
+      ),
+    ).toBe(false);
   });
 });
 

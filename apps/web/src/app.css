@@ -1888,6 +1888,7 @@ button[data-action-evidence="before"]:hover:not(:disabled) {
   display: flex;
   gap: 0.25rem;
 }
+/* biome-ignore lint/style/noDescendingSpecificity: base zoom-control look intentionally sits below earlier higher-specificity button state rules. */
 .memory-graph-zoom-controls button {
   min-width: 2rem;
   min-height: 2rem;
@@ -2378,6 +2379,7 @@ button[data-action-evidence="before"]:hover:not(:disabled) {
   border-color: var(--border);
   color: var(--foreground);
 }
+/* biome-ignore lint/style/noDescendingSpecificity: base button styling intentionally sits below the earlier higher-specificity segmented-control button states. */
 #autonomy .autonomy-card-confirm button {
   padding: 0.1875rem 0.625rem;
   font-size: 0.75rem;
@@ -2489,6 +2491,7 @@ button[data-action-evidence="before"]:hover:not(:disabled) {
   align-items: center;
   gap: 0.375rem;
 }
+/* biome-ignore lint/style/noDescendingSpecificity: base button styling intentionally sits below the earlier higher-specificity segmented-control button states. */
 #autonomy .autonomy-btnrow button {
   padding: 0.3125rem 0.75rem;
   font-size: 0.875rem;
@@ -2508,12 +2511,16 @@ button[data-action-evidence="before"]:hover:not(:disabled) {
 #autonomy .autonomy-correct-row :is(input, button) {
   height: 2.25rem;
 }
+/* biome-ignore lint/style/noDescendingSpecificity: base button styling intentionally sits below the earlier higher-specificity segmented-control button states. */
 #autonomy .autonomy-correct-row button {
   padding: 0 0.875rem;
   font-size: 0.875rem;
 }
 #autonomy .autonomy-primary,
-#autonomy .autonomy-submit button {
+/* biome-ignore lint/style/noDescendingSpecificity: base submit-button styling intentionally sits below the earlier higher-specificity segmented-control button states. */
+  #autonomy
+  .autonomy-submit
+  button {
   border-color: color-mix(in oklch, var(--au-accent) 55%, transparent);
   color: var(--au-accent);
 }
@@ -2541,6 +2548,7 @@ button[data-action-evidence="before"]:hover:not(:disabled) {
 #autonomy-conflicts {
   flex: 1 1 12rem;
 }
+/* biome-ignore lint/style/noDescendingSpecificity: base button styling intentionally sits below the earlier higher-specificity segmented-control button states. */
 #autonomy .autonomy-conflict-row button {
   padding: 0.25rem 0.625rem;
   font-size: 0.8125rem;
@@ -2642,6 +2650,7 @@ button[data-action-evidence="before"]:hover:not(:disabled) {
   justify-content: flex-end;
   margin-top: 0.25rem;
 }
+/* biome-ignore lint/style/noDescendingSpecificity: base button styling intentionally sits below the earlier higher-specificity segmented-control button states. */
 #autonomy .autonomy-submit button {
   padding: 0.375rem 1rem;
   font-size: 0.875rem;
@@ -2756,6 +2765,7 @@ button[data-action-evidence="before"]:hover:not(:disabled) {
   gap: 0.25rem 0.75rem;
   font: 0.6875rem var(--font-mono);
 }
+/* biome-ignore lint/style/noDescendingSpecificity: legend spans are unrelated to the earlier form-label span rule; their selector scopes do not overlap. */
 .autonomy-vis-legend span {
   color: var(--vt);
 }
@@ -2767,6 +2777,7 @@ button[data-action-evidence="before"]:hover:not(:disabled) {
   background: var(--background);
   box-shadow: var(--shadow-sm);
 }
+/* biome-ignore lint/style/noDescendingSpecificity: base tab styling intentionally sits below earlier higher-specificity button state rules. */
 .autonomy-vis-tabs button {
   border: 0;
   border-radius: 0;
@@ -2882,7 +2893,9 @@ button[data-action-evidence="before"]:hover:not(:disabled) {
   align-items: center;
   gap: 0.3rem;
 }
+/* biome-ignore lint/style/noDescendingSpecificity: quick-action button base sizing sits below earlier higher-specificity button rules. */
 .autonomy-vis-quickgroup button,
+/* biome-ignore lint/style/noDescendingSpecificity: kcard-action button base sizing sits below earlier higher-specificity button rules. */
 .autonomy-vis-kcard-actions button {
   padding: 0.2rem 0.55rem;
   font-size: 0.72rem;
@@ -2959,6 +2972,10 @@ button[data-action-evidence="before"]:hover:not(:disabled) {
     width: 100%;
     margin-left: 0;
   }
+  /* Touch floor: >=44px targets on phones. */
+  #autonomy button {
+    min-height: 44px;
+  }
   #autonomy .autonomy-segmented button {
     flex: 1 1 0;
   }
@@ -2984,10 +3001,6 @@ button[data-action-evidence="before"]:hover:not(:disabled) {
     padding-left: 0;
     border-top: 1px solid var(--border-subtle);
     border-left: 0;
-  }
-  /* Touch floor: >=44px targets on phones. */
-  #autonomy button {
-    min-height: 44px;
   }
 }
 @media (max-width: 520px) {

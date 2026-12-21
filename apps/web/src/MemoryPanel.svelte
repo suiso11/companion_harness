@@ -1,15 +1,15 @@
 <script lang="ts">
 // PR-5 native memory page (first non-chat surface).
 //
-// Same public API + DOM test ids as the legacy panel
-// (`apps/server/src/ui/client.ts` searchMemories/openMemoryDetail/
-// stageMemoryMutation): explicit search binds an opaque mN handle to its
-// (sessionId, searchId, runId) scope, detail compares the immutable cited
-// snapshot with the live record, and correct/retire/reactivate stage a
-// keyed operation that is polled to its durable ack. The chat shell still
+// Same public API + DOM test ids as the original panel: explicit search
+// binds an opaque mN handle to its (sessionId, searchId, runId) scope, detail
+// compares the immutable cited snapshot with the live record, and
+// correct/retire/reactivate stage a keyed operation that is polled to its
+// durable ack. The chat shell still
 // provides the conversation/composer (the memory e2e cultivates a fact
 // there before searching).
 import { untrack } from "svelte";
+import { errorCode, fetchJson, postJson, randomUuid } from "./lib/api.js";
 import {
   formatRecordedAt,
   GraphCanvas,
@@ -18,10 +18,8 @@ import {
   memoryListRows,
   parseGraphData,
   withTopicHubs,
-} from "../../server/src/ui/graph.js";
-import { formatMemoryDetailText } from "../../server/src/ui/memory_detail.js";
-import { returnToBrowseGenerations } from "../../server/src/ui/memory_list_actions.js";
-import { errorCode, fetchJson, postJson, randomUuid } from "./lib/api.js";
+} from "./lib/graph.js";
+import { formatMemoryDetailText } from "./lib/memory_detail.js";
 import {
   formatEpisodePeriod,
   type MemoryEpisode,
@@ -34,6 +32,7 @@ import {
   invalidateAfterMutation,
   retainLoadedGraph,
 } from "./lib/memory_graph_state.js";
+import { returnToBrowseGenerations } from "./lib/memory_list_actions.js";
 import {
   browseFailure,
   browseStatusText,
@@ -1423,8 +1422,8 @@ $effect(() => {
       </p>
     </div>
   {:else if view === "activity"}
-    {#await import("./MemoryActivityPanel.svelte") then module}
-      <svelte:component this={module.default} />
+    {#await import("./MemoryActivityPanel.svelte") then { default: MemoryActivityPanel }}
+      <MemoryActivityPanel />
     {/await}
   {:else if view === "episodes"}
     <p id="memory-episodes-status" class="memory-notice" aria-live="polite">

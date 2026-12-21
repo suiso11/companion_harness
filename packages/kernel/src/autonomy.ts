@@ -62,6 +62,7 @@ import {
   type ConversationDraftKind,
   type ConversationProposalTarget,
   ConversationProposalViewSchema,
+  countCodePoints,
   IDEMPOTENCY_SCOPE_AUTONOMY_CONTROL,
   isStrictCalendarInstant,
   type ProvenanceSource,
@@ -77,10 +78,8 @@ import {
   generateId,
   IDEMPOTENCY_OPERATIONS,
   isUuidV4,
-  readIdempotencyRow,
   requestHash,
   withImmediateTx,
-  writeIdempotencyRow,
 } from "./canonical.js";
 import {
   IdempotencyConflictError,
@@ -92,6 +91,15 @@ import {
   flagHandoffReevaluationInTx,
   flagHandoffTaskReparentInTx,
 } from "./handoff.js";
+import {
+  readStoredIdempotency,
+  writeStoredIdempotency,
+} from "./kernel_idempotency.js";
+import { withSavepointTx } from "./kernel_tx.js";
+import {
+  requireUuidV4 as requireId,
+  requireIdempotencyKey as requireKey,
+} from "./kernel_validation.js";
 import { flagLearningReevaluationInTx } from "./learning.js";
 import {
   enqueueShadowSourceInTx,
@@ -172,124 +180,17 @@ function parseOrValidation<T>(fn: () => T, what: string): T {
   }
 }
 
-function requireKey(key: unknown): string {
-  if (!isUuidV4(key)) {
-    throw new RepositoryValidationError("Idempotency-Key must be a UUID v4");
-  }
-  return (key as string).toLowerCase();
-}
-
-function requireId(id: unknown, what: string): string {
-  if (!isUuidV4(id)) {
-    throw new RepositoryValidationError(`${what} must be a UUID v4`);
-  }
-  return id as string;
-}
-
-/** Shared BEGIN IMMEDIATE helper (re-exported; trial leaf imports from canonical). */
-export { withImmediateTx };
-
 function withImmediate<T>(db: Database.Database, fn: () => T): T {
+  // Nested inside a caller's BEGIN IMMEDIATE (proposal adoption composes
+  // purpose/task creation atomically in ONE outer transaction): join via
+  // SAVEPOINT so an inner failure rolls back to the savepoint without
+  // breaking the outer transaction. Same-name stacking is safe (SQLite
+  // releases them LIFO). Top-level callers keep the exact BEGIN
+  // IMMEDIATE ... COMMIT behavior.
   if (db.inTransaction) {
-    // Nested inside a caller's BEGIN IMMEDIATE (proposal adoption composes
-    // purpose/task creation atomically in ONE outer transaction): join via
-    // SAVEPOINT so an inner failure rolls back to the savepoint without
-    // breaking the outer transaction. Same-name stacking is safe (SQLite
-    // releases them LIFO). Top-level callers keep the exact BEGIN
-    // IMMEDIATE ... COMMIT behavior below (no consumer change).
-    db.exec("SAVEPOINT av_nested_tx");
-    try {
-      const out = fn();
-      db.exec("RELEASE av_nested_tx");
-      return out;
-    } catch (error) {
-      try {
-        db.exec("ROLLBACK TO av_nested_tx");
-      } catch {
-        // Best effort: the original error carries the failure.
-      }
-      try {
-        db.exec("RELEASE av_nested_tx");
-      } catch {
-        // Best effort: the original error carries the failure.
-      }
-      throw error;
-    }
+    return withSavepointTx(db, "av_nested_tx", fn);
   }
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    const out = fn();
-    db.exec("COMMIT");
-    return out;
-  } catch (error) {
-    try {
-      db.exec("ROLLBACK");
-    } catch {
-      // Best effort: the original error carries the failure.
-    }
-    throw error;
-  }
-}
-
-/** Shared idempotency-cache read (re-exported; trial leaf imports from canonical). */
-export function readStoredResponse(
-  db: Database.Database,
-  scope: string,
-  key: string,
-): {
-  requestHash: string;
-  responseStatus: number;
-  responseBody: unknown;
-} | null {
-  const row = readIdempotencyRow(db, scope, key);
-  if (row === null) {
-    return null;
-  }
-  return {
-    requestHash: row.requestHash,
-    responseStatus: row.responseStatus,
-    responseBody: parseOrValidation(
-      () => JSON.parse(row.responseBody),
-      "stored idempotency body",
-    ),
-  };
-}
-
-function toStoredResponse(
-  db: Database.Database,
-  scope: string,
-  key: string,
-): {
-  requestHash: string;
-  responseStatus: number;
-  responseBody: unknown;
-} | null {
-  return readStoredResponse(db, scope, key);
-}
-
-/** Shared idempotency-cache write (re-exported; trial leaf imports from canonical). */
-export function writeStoredResponse(
-  db: Database.Database,
-  scope: string,
-  key: string,
-  hash: string,
-  status: number,
-  body: unknown,
-  now: number,
-): void {
-  storeIdempotentResponse(db, scope, key, hash, status, body, now);
-}
-
-function storeIdempotentResponse(
-  db: Database.Database,
-  scope: string,
-  key: string,
-  hash: string,
-  status: number,
-  body: unknown,
-  now: number,
-): void {
-  writeIdempotencyRow(db, scope, key, hash, status, JSON.stringify(body), now);
+  return withImmediateTx(db, fn);
 }
 
 function requireSession(db: Database.Database, sessionId: string): void {
@@ -813,7 +714,7 @@ export function createPurpose(
     // Ownership-first: unknown/foreign sessions are 404 before any
     // idempotency-cache read (never a 409 on a replayed key).
     requireSession(db, session);
-    const existing = toStoredResponse(db, scope, key);
+    const existing = readStoredIdempotency(db, scope, key);
     if (existing !== null) {
       if (existing.requestHash !== hash) {
         throw new IdempotencyConflictError(scope);
@@ -898,7 +799,7 @@ export function createPurpose(
       throw new RepositoryNotFoundError(`purpose ${id} not found`);
     }
     const body = toPurposeView(row);
-    storeIdempotentResponse(db, scope, key, hash, 201, body, now);
+    writeStoredIdempotency(db, scope, key, hash, 201, body, now);
     return { status: 201, body, replayed: false };
   });
 }
@@ -1174,7 +1075,7 @@ export function recordPurposeConflict(
     // before any idempotency-cache read.
     const a = assertOwnedPurpose(db, session, first);
     const b = assertOwnedPurpose(db, session, second);
-    const existing = toStoredResponse(db, scope, key);
+    const existing = readStoredIdempotency(db, scope, key);
     if (existing !== null) {
       if (existing.requestHash !== hash) {
         throw new IdempotencyConflictError(scope);
@@ -1219,7 +1120,7 @@ export function recordPurposeConflict(
         purposeBId: second,
         createdAt: prior.created_at,
       };
-      storeIdempotentResponse(db, scope, key, hash, 200, body, now);
+      writeStoredIdempotency(db, scope, key, hash, 200, body, now);
       return { status: 200, body, replayed: false };
     }
     const id = generateId();
@@ -1246,7 +1147,7 @@ export function recordPurposeConflict(
       purposeBId: second,
       createdAt: now,
     };
-    storeIdempotentResponse(db, scope, key, hash, 201, body, now);
+    writeStoredIdempotency(db, scope, key, hash, 201, body, now);
     return { status: 201, body, replayed: false };
   });
 }
@@ -1309,7 +1210,7 @@ export function correctPurpose(
     // read. Version/state checks stay AFTER the cache so verbatim replay
     // of an accepted key is preserved.
     const oldRow = assertOwnedPurpose(db, session, input.purposeId);
-    const existing = toStoredResponse(db, scope, key);
+    const existing = readStoredIdempotency(db, scope, key);
     if (existing !== null) {
       if (existing.requestHash !== hash) {
         throw new IdempotencyConflictError(scope);
@@ -1555,7 +1456,7 @@ export function correctPurpose(
       old: toPurposeView(oldCurrent),
       current: toPurposeView(newCurrent),
     };
-    storeIdempotentResponse(db, scope, key, hash, 201, body, now);
+    writeStoredIdempotency(db, scope, key, hash, 201, body, now);
     return { status: 201, body, replayed: false };
   });
 }
@@ -1697,7 +1598,7 @@ function transitionPurpose(
     // Ownership-first: foreign ids are 404 before any idempotency-cache
     // read. Version/state checks stay AFTER the cache (verbatim replay).
     const row = assertOwnedPurpose(db, session, purpose);
-    const existing = toStoredResponse(db, scope, canonical);
+    const existing = readStoredIdempotency(db, scope, canonical);
     if (existing !== null) {
       if (existing.requestHash !== hash) {
         throw new IdempotencyConflictError(scope);
@@ -1802,7 +1703,7 @@ function transitionPurpose(
       throw new RepositoryNotFoundError(`purpose ${row.id} not found`);
     }
     const body = toPurposeView(current);
-    storeIdempotentResponse(db, scope, canonical, hash, 200, body, now);
+    writeStoredIdempotency(db, scope, canonical, hash, 200, body, now);
     return { status: 200, body, replayed: false };
   });
 }
@@ -1892,7 +1793,7 @@ export function confirmPurpose(
     if (row.kind !== "goal") {
       throw new PurposeNotGoalError(row.kind);
     }
-    const existing = toStoredResponse(db, scope, key);
+    const existing = readStoredIdempotency(db, scope, key);
     if (existing !== null) {
       if (existing.requestHash !== hash) {
         throw new IdempotencyConflictError(scope);
@@ -1964,7 +1865,7 @@ export function confirmPurpose(
       throw new RepositoryNotFoundError(`purpose ${row.id} not found`);
     }
     const body = toPurposeView(current);
-    storeIdempotentResponse(db, scope, key, hash, 200, body, now);
+    writeStoredIdempotency(db, scope, key, hash, 200, body, now);
     return { status: 200, body, replayed: false };
   });
 }
@@ -2011,7 +1912,7 @@ export function createTask(
     // Ownership-first: unknown/foreign sessions are 404 before any
     // idempotency-cache read (never a 409 on a replayed key).
     requireSession(db, session);
-    const existing = toStoredResponse(db, scope, key);
+    const existing = readStoredIdempotency(db, scope, key);
     if (existing !== null) {
       if (existing.requestHash !== hash) {
         throw new IdempotencyConflictError(scope);
@@ -2081,7 +1982,7 @@ export function createTask(
       throw new RepositoryNotFoundError(`task ${id} not found`);
     }
     const body = toTaskView(row);
-    storeIdempotentResponse(db, scope, key, hash, 201, body, now);
+    writeStoredIdempotency(db, scope, key, hash, 201, body, now);
     return { status: 201, body, replayed: false };
   });
 }
@@ -2271,7 +2172,7 @@ function transitionTask(
     // Ownership-first: foreign ids are 404 before any idempotency-cache
     // read. Version/state checks stay AFTER the cache (verbatim replay).
     const row = assertOwnedTask(db, session, task);
-    const existing = toStoredResponse(db, scope, canonical);
+    const existing = readStoredIdempotency(db, scope, canonical);
     if (existing !== null) {
       if (existing.requestHash !== hash) {
         throw new IdempotencyConflictError(scope);
@@ -2377,7 +2278,7 @@ function transitionTask(
     }
     const body = toTaskView(current);
     invalidateTrialsForScope(db, session, row.scope, `task_${operation}`, now);
-    storeIdempotentResponse(db, scope, canonical, hash, 200, body, now);
+    writeStoredIdempotency(db, scope, canonical, hash, 200, body, now);
     return { status: 200, body, replayed: false };
   });
 }
@@ -2485,7 +2386,7 @@ export function holdTask(
     // Ownership-first: foreign ids are 404 before any idempotency-cache
     // read. Version/state checks stay AFTER the cache (verbatim replay).
     const row = assertOwnedTask(db, session, task);
-    const existing = toStoredResponse(db, scope, canonical);
+    const existing = readStoredIdempotency(db, scope, canonical);
     if (existing !== null) {
       if (existing.requestHash !== hash) {
         throw new IdempotencyConflictError(scope);
@@ -2559,7 +2460,7 @@ export function holdTask(
     }
     const body = toTaskView(current);
     invalidateTrialsForScope(db, session, row.scope, "task_held", now);
-    storeIdempotentResponse(db, scope, canonical, hash, 200, body, now);
+    writeStoredIdempotency(db, scope, canonical, hash, 200, body, now);
     return { status: 200, body, replayed: false };
   });
 }
@@ -2603,7 +2504,7 @@ export function resumeTask(
     // Ownership-first: foreign ids are 404 before any idempotency-cache
     // read. Version/state checks stay AFTER the cache (verbatim replay).
     const row = assertOwnedTask(db, session, task);
-    const existing = toStoredResponse(db, scope, canonical);
+    const existing = readStoredIdempotency(db, scope, canonical);
     if (existing !== null) {
       if (existing.requestHash !== hash) {
         throw new IdempotencyConflictError(scope);
@@ -2810,7 +2711,7 @@ export function resumeTask(
         invalidateTrialsForScope(db, session, np.scope, "task_reparented", now);
       }
     }
-    storeIdempotentResponse(db, scope, canonical, hash, 200, body, now);
+    writeStoredIdempotency(db, scope, canonical, hash, 200, body, now);
     return { status: 200, body, replayed: false };
   });
 }
@@ -2983,10 +2884,6 @@ function appendProposalEventInTx(
   );
 }
 
-function codePointsOf(text: string): number {
-  return Array.from(text).length;
-}
-
 /**
  * Count EXACT occurrences of `quote` inside `body`, including overlaps
  * (e.g. quote "aa" occurs twice in body "aaa"). Matching is exact on the
@@ -3072,14 +2969,14 @@ export function stageConversationProposal(
     );
   }
   const quoteCap = draft.target === "task" ? 256 : 2000;
-  if (codePointsOf(quote) > quoteCap) {
+  if (countCodePoints(quote) > quoteCap) {
     throw new RepositoryValidationError(
       `sourceQuote over ${quoteCap} code points`,
     );
   }
   if (
     draft.interpretation.length === 0 ||
-    codePointsOf(draft.interpretation) > 2000
+    countCodePoints(draft.interpretation) > 2000
   ) {
     throw new RepositoryValidationError(
       "interpretation must be 1..2000 code points",
@@ -3153,7 +3050,7 @@ export function stageConversationProposal(
   );
   const scope = `session:${session}:conv_proposal`;
   return withImmediate(db, () => {
-    const existing = toStoredResponse(db, scope, key);
+    const existing = readStoredIdempotency(db, scope, key);
     if (existing !== null) {
       if (existing.requestHash !== hash) {
         throw new IdempotencyConflictError(scope);
@@ -3176,7 +3073,7 @@ export function stageConversationProposal(
       .get(session, hash) as RawProposal | undefined;
     if (dup !== undefined) {
       const body = toProposalView(dup);
-      storeIdempotentResponse(db, scope, key, hash, 200, body, now);
+      writeStoredIdempotency(db, scope, key, hash, 200, body, now);
       return { status: 200, body, replayed: true };
     }
     if (draft.target === "task") {
@@ -3251,7 +3148,7 @@ export function stageConversationProposal(
       throw new RepositoryNotFoundError(`proposal ${id} not found`);
     }
     const body = toProposalView(row);
-    storeIdempotentResponse(db, scope, key, hash, 201, body, now);
+    writeStoredIdempotency(db, scope, key, hash, 201, body, now);
     return { status: 201, body, replayed: false };
   });
 }
@@ -3488,7 +3385,7 @@ export function acceptConversationProposal(
     },
   );
   return withImmediate(db, () => {
-    const existing = toStoredResponse(db, scope, key);
+    const existing = readStoredIdempotency(db, scope, key);
     if (existing !== null) {
       if (existing.requestHash !== hash) {
         throw new IdempotencyConflictError(scope);
@@ -3663,7 +3560,7 @@ export function acceptConversationProposal(
       task:
         target === "task" ? (adopted as ReturnType<typeof toTaskView>) : null,
     };
-    storeIdempotentResponse(db, scope, key, hash, 201, body, now);
+    writeStoredIdempotency(db, scope, key, hash, 201, body, now);
     return { status: 201, body, replayed: false };
   });
 }
@@ -3710,7 +3607,7 @@ export function rejectConversationProposal(
     { sessionId: session, proposalId: proposal, expectedVersion },
   );
   return withImmediate(db, () => {
-    const existing = toStoredResponse(db, scope, key);
+    const existing = readStoredIdempotency(db, scope, key);
     if (existing !== null) {
       if (existing.requestHash !== hash) {
         throw new IdempotencyConflictError(scope);
@@ -3753,7 +3650,7 @@ export function rejectConversationProposal(
       throw new RepositoryNotFoundError(`proposal ${row.id} not found`);
     }
     const body = toProposalView(current);
-    storeIdempotentResponse(db, scope, key, hash, 200, body, now);
+    writeStoredIdempotency(db, scope, key, hash, 200, body, now);
     return { status: 200, body, replayed: false };
   });
 }
@@ -3874,7 +3771,7 @@ export function setAutonomyControl(
     },
   );
   return withImmediate(db, () => {
-    const existing = toStoredResponse(db, scope, key);
+    const existing = readStoredIdempotency(db, scope, key);
     if (existing !== null) {
       if (existing.requestHash !== hash) {
         throw new IdempotencyConflictError(scope);
@@ -3940,7 +3837,7 @@ export function setAutonomyControl(
       revokeAllClaimedForStop(db, now);
     }
     const body = getAutonomyControl(db);
-    storeIdempotentResponse(db, scope, key, hash, 200, body, now);
+    writeStoredIdempotency(db, scope, key, hash, 200, body, now);
     return { status: 200, body, replayed: false };
   });
 }

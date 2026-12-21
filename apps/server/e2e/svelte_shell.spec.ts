@@ -1,5 +1,5 @@
-// PR-1 Svelte shell acceptance: the default `/` route serves the NEW Svelte
-// chat UI (not the `/legacy` vanilla shell) with the dark-only theme, and
+// PR-1/PR-6 Svelte shell acceptance: the default `/` route serves the Svelte
+// chat UI with the dark-only theme (the retired `/legacy` shell is 404), and
 // the 375px smartphone floor holds (no horizontal overflow, send target
 // >=44px). Real browser over the production UI/server with no API mocks
 // (same deterministic fake RunStrategy harness as conversation.spec.ts).
@@ -41,12 +41,13 @@ test.afterEach(async ({ request }) => {
   await control(request, "/release");
 });
 
-test("new Svelte shell at / is dark-only", async ({ page }) => {
-  // The SSR shell carries the Svelte bundle (and not the vanilla client),
-  // proving `/` serves the NEW UI while `/legacy` keeps the vanilla shell.
+test("new Svelte shell at / is dark-only", async ({ page, request }) => {
+  // The SSR shell carries only the Svelte bundle (no legacy client), and the
+  // retired `/legacy` route is gone.
   const html = await page.content();
   expect(html).toContain('src="/assets/svelte-app.js"');
-  expect(html).not.toContain('src="/assets/client.js"');
+  const legacy = await request.get("/legacy");
+  expect(legacy.status()).toBe(404);
   // Computed body background is dark. Chromium serializes an oklch() token
   // as-is, so read its L (0..1) instead of digits: the hue/chroma digits are
   // not channels. rgb()/rgba() fall back to max-channel / 255.

@@ -24,10 +24,8 @@ import {
   canonicalJsonString,
   generateId,
   IDEMPOTENCY_OPERATIONS,
-  readIdempotencyRow,
   requestHash,
   withImmediateTx,
-  writeIdempotencyRow,
 } from "./canonical.js";
 import {
   IdempotencyConflictError,
@@ -36,6 +34,14 @@ import {
   RepositoryValidationError,
   TrialStageError,
 } from "./errors.js";
+import {
+  readStoredIdempotency,
+  writeStoredIdempotency,
+} from "./kernel_idempotency.js";
+import {
+  requireUuidV4 as requireId,
+  requireIdempotencyKey as requireKey,
+} from "./kernel_validation.js";
 
 export type { TrialProfileSnapshot, TrustedRuntimeObservation };
 
@@ -55,52 +61,6 @@ function parseOr<T>(fn: () => T, what: string): T {
       cause: e,
     });
   }
-}
-function requireKey(k: unknown): string {
-  const s = typeof k === "string" ? k.toLowerCase() : "";
-  if (
-    !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
-      s,
-    )
-  )
-    throw new RepositoryValidationError("Idempotency-Key must be a UUID v4");
-  return s;
-}
-function requireId(id: unknown, what: string): string {
-  if (
-    typeof id !== "string" ||
-    !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
-      id,
-    )
-  )
-    throw new RepositoryValidationError(`${what} must be a UUID v4`);
-  return id;
-}
-function withImmediate<T>(db: Database.Database, fn: () => T): T {
-  return withImmediateTx(db, fn);
-}
-function stored(db: Database.Database, scope: string, key: string) {
-  const row = readIdempotencyRow(db, scope, key);
-  if (!row) return null;
-  return {
-    requestHash: row.requestHash,
-    status: row.responseStatus,
-    body: parseOr(
-      () => JSON.parse(row.responseBody),
-      "stored idempotency body",
-    ),
-  };
-}
-function store(
-  db: Database.Database,
-  scope: string,
-  key: string,
-  hash: string,
-  status: number,
-  body: unknown,
-  now: number,
-) {
-  writeIdempotencyRow(db, scope, key, hash, status, JSON.stringify(body), now);
 }
 function requireSession(db: Database.Database, s: string) {
   const r = db.prepare("SELECT id FROM sessions WHERE id=?").get(s) as
@@ -689,16 +649,16 @@ export function stageTrialProposal(
       profile: JSON.parse(profileBindingKey(profile)),
     },
   );
-  return withImmediate(db, () => {
+  return withImmediateTx(db, () => {
     requireSession(db, session);
-    const ex = stored(db, scope, key);
+    const ex = readStoredIdempotency(db, scope, key);
     if (ex) {
       if (ex.requestHash !== hash) throw new IdempotencyConflictError(scope);
       // Replayed old cached DTO returned unchanged: never rewritten.
       return {
-        status: ex.status,
+        status: ex.responseStatus,
         body: parseOr(
-          () => TrialProposalViewSchema.parse(ex.body),
+          () => TrialProposalViewSchema.parse(ex.responseBody),
           "stored proposal",
         ),
         replayed: true,
@@ -881,7 +841,7 @@ export function stageTrialProposal(
         }),
       "proposal view",
     );
-    store(db, scope, key, hash, 201, body, now);
+    writeStoredIdempotency(db, scope, key, hash, 201, body, now);
     return { status: 201, body, replayed: false };
   });
 }
@@ -1080,7 +1040,7 @@ export function derivePolicyTrialGrant(
   const now = nowMs(options.now);
   const profile = profileOrThrow(options.profile);
   assertWorkspaceAlias(options.workspaceAlias, "workspaceAlias");
-  return withImmediate(db, () => {
+  return withImmediateTx(db, () => {
     requireSession(db, session);
     if (input.workspaceAlias !== options.workspaceAlias)
       throw new RepositoryValidationError(
@@ -1334,7 +1294,7 @@ export function approveTrialProposal(
   const profile = profileOrThrow(options.profile);
   assertWorkspaceAlias(options.workspaceAlias, "workspaceAlias");
   const scope = `trial-proposal:${pid}`;
-  const out = withImmediate(
+  const out = withImmediateTx(
     db,
     (): {
       status: number;
@@ -1368,12 +1328,12 @@ export function approveTrialProposal(
           ...(options.allowWrite === true ? { allowWrite: true } : {}),
         },
       );
-      const ex = stored(db, scope, key);
+      const ex = readStoredIdempotency(db, scope, key);
       if (ex) {
         if (ex.requestHash !== hash) throw new IdempotencyConflictError(scope);
         return {
-          status: ex.status,
-          body: ex.body as {
+          status: ex.responseStatus,
+          body: ex.responseBody as {
             executionId: string;
             proposalId: string;
             sessionId: string;
@@ -1495,7 +1455,7 @@ export function approveTrialProposal(
         controlGeneration: ctl.version,
         createdAt: now,
       };
-      store(db, scope, key, hash, 201, body, now);
+      writeStoredIdempotency(db, scope, key, hash, 201, body, now);
       return { status: 201, body, replayed: false };
     },
   );
@@ -1676,7 +1636,7 @@ export function claimTrialGrant(
       profile: JSON.parse(profileBindingKey(profile)),
     },
   );
-  return withImmediate(db, () => {
+  return withImmediateTx(db, () => {
     // Owner/foreign check BEFORE any cache read (foreign => 404, never 409).
     const g = db
       .prepare("SELECT * FROM trial_grants WHERE execution_id=?")
@@ -1701,12 +1661,12 @@ export function claimTrialGrant(
         `grant ${exec} not found in session ${session}`,
       );
     // Cached same-key success replays BEFORE current profile/control/authority.
-    const ex = stored(db, scope, key);
+    const ex = readStoredIdempotency(db, scope, key);
     if (ex) {
       if (ex.requestHash !== hash) throw new IdempotencyConflictError(scope);
       return {
-        status: ex.status,
-        body: ex.body as {
+        status: ex.responseStatus,
+        body: ex.responseBody as {
           kind: "replay" | "result";
           grant: unknown;
           request: TrialLaunchRequest;
@@ -1728,7 +1688,7 @@ export function claimTrialGrant(
         request: req,
         applied: false,
       };
-      store(db, scope, key, hash, 200, body, now);
+      writeStoredIdempotency(db, scope, key, hash, 200, body, now);
       return { status: 200, body, replayed: false };
     }
     if (
@@ -1911,7 +1871,7 @@ export function claimTrialGrant(
       request: req,
       applied: true,
     };
-    store(db, scope, key, hash, 200, body, now);
+    writeStoredIdempotency(db, scope, key, hash, 200, body, now);
     return { status: 200, body, replayed: false };
   });
 }
@@ -2172,7 +2132,7 @@ export function registerWorkerBoot(
     throw new RepositoryValidationError("bootId must be 1..128 chars");
   // Ticks are ALWAYS required: omission never replays, never registers.
   const ticks = requireTicks(input.processStartTicks);
-  return withImmediate(db, () => {
+  return withImmediateTx(db, () => {
     const g = db
       .prepare(
         "SELECT execution_id, session_id, status, cancel_requested, request_json FROM trial_grants WHERE execution_id=?",
@@ -2325,7 +2285,7 @@ export function issueLaunchPermit(
       executionId: exec,
     },
   );
-  return withImmediate(db, () => {
+  return withImmediateTx(db, () => {
     const g = db
       .prepare("SELECT * FROM trial_grants WHERE execution_id=?")
       .get(exec) as
@@ -2357,7 +2317,7 @@ export function issueLaunchPermit(
       throw new RepositoryValidationError(
         "launch permit already issued: one-use only",
       );
-    const ex = stored(db, scope, key);
+    const ex = readStoredIdempotency(db, scope, key);
     if (ex)
       throw new RepositoryValidationError(
         "launch permit already issued: one-use only",
@@ -2498,7 +2458,7 @@ export function issueLaunchPermit(
       issuedAt: now,
       consumedAt: now,
     };
-    store(db, scope, key, hash, 201, body, now);
+    writeStoredIdempotency(db, scope, key, hash, 201, body, now);
     return { status: 201, body, replayed: false };
   });
 }
@@ -3256,7 +3216,7 @@ export function recordWorkerResult(
     throw new RepositoryValidationError("result outputMatched must be boolean");
   if (r.noTimeout !== true && r.noTimeout !== false)
     throw new RepositoryValidationError("result noTimeout must be boolean");
-  return withImmediate(db, () => {
+  return withImmediateTx(db, () => {
     const g = db
       .prepare("SELECT * FROM trial_grants WHERE execution_id=?")
       .get(exec) as
@@ -3540,7 +3500,7 @@ export function recordQuiescence(
     };
   }
   const exec = requireId(executionId, "executionId");
-  return withImmediate(db, () => {
+  return withImmediateTx(db, () => {
     const g = db
       .prepare(
         "SELECT session_id, status FROM trial_grants WHERE execution_id=?",
@@ -3613,7 +3573,7 @@ export function reconcileTrialExpiry(
   now?: number,
 ): { expired: number; revoked: number } {
   const at = nowMs(now);
-  return withImmediate(db, () => {
+  return withImmediateTx(db, () => {
     const staged = db
       .prepare("SELECT id, expiry FROM trial_proposals WHERE status='staged'")
       .all() as { id: string; expiry: string }[];
@@ -3826,7 +3786,7 @@ export function fenceUnknownExecution(
     return n;
   };
   if ((db as unknown as { inTransaction: boolean }).inTransaction) return run();
-  return withImmediate(db, run);
+  return withImmediateTx(db, run);
 }
 /** Trusted clearing of ONE exact fence row: requires the row's executionId
  * plus a validated trusted observation for THAT execution (scopeState gone,
@@ -3846,7 +3806,7 @@ export function clearAliasFence(
     throw new RepositoryValidationError(
       "fence clear requires trusted scope gone + frontend settled",
     );
-  return withImmediate(db, () => {
+  return withImmediateTx(db, () => {
     const row = db
       .prepare(
         "SELECT workspace_alias FROM trial_alias_fences WHERE workspace_alias=? AND execution_id=? AND cleared_at IS NULL",
@@ -3869,7 +3829,7 @@ export function expireTrialProposal(
   proposalId: string,
   now: number,
 ): void {
-  withImmediate(db, () => {
+  withImmediateTx(db, () => {
     const p = db
       .prepare("SELECT session_id, status FROM trial_proposals WHERE id=?")
       .get(proposalId) as { session_id: string; status: string } | undefined;

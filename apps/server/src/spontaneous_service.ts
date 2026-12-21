@@ -568,7 +568,7 @@ export function createSpontaneousService(
           maxResponseBytes: Math.min(webSearch.max_response_bytes, 512 * 1024),
           signal: controller.signal,
         });
-      } catch (error) {
+      } catch {
         log("warn", "speech.web_search_failed");
         continue;
       }

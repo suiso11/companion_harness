@@ -31,6 +31,8 @@ import {
   BUNDLED_VOICE_PROFILE_IDS,
   type BundledVoiceProfileId,
   DEFAULT_POLICY_CAPS,
+  DEFAULT_VOICE_TIMEOUT_MS,
+  MAX_VOICE_TIMEOUT_MS,
   type PolicyCaps,
 } from "@companion/kernel";
 import {
@@ -153,15 +155,7 @@ export function parseActionConfig(raw: string | undefined): ActionConfig {
   if (raw === undefined) {
     return DEFAULT_ACTION_CONFIG;
   }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    throw configError("action config must be a JSON object");
-  }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    throw configError("action config must be a JSON object");
-  }
+  const parsed = requireConfigObject(raw, "action config");
   for (const key of Object.keys(parsed)) {
     if (key !== "optIn" && key !== "writeEnabled" && key !== "createEnabled") {
       throw configError("action config has an unknown key");
@@ -300,15 +294,7 @@ export function parseRemoteConfig(raw: string | undefined): RemoteConfig {
   if (raw === undefined) {
     return DEFAULT_REMOTE_CONFIG;
   }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    throw configError("remote config must be a JSON object");
-  }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    throw configError("remote config must be a JSON object");
-  }
+  const parsed = requireConfigObject(raw, "remote config");
   for (const key of Object.keys(parsed)) {
     if (
       key !== "enabled" &&
@@ -368,28 +354,28 @@ export function parseRemoteConfig(raw: string | undefined): RemoteConfig {
     }
     passwordFile = record.passwordFile;
   }
-  const absoluteTimeoutMs = requireRemoteBoundedInt(
+  const absoluteTimeoutMs = requireBoundedInt(
     record.absoluteTimeoutMs,
     DEFAULT_REMOTE_ABSOLUTE_TIMEOUT_MS,
     MIN_REMOTE_ABSOLUTE_TIMEOUT_MS,
     MAX_REMOTE_ABSOLUTE_TIMEOUT_MS,
     "remote absolute session timeout",
   );
-  const idleTimeoutMs = requireRemoteBoundedInt(
+  const idleTimeoutMs = requireBoundedInt(
     record.idleTimeoutMs,
     DEFAULT_REMOTE_IDLE_TIMEOUT_MS,
     MIN_REMOTE_IDLE_TIMEOUT_MS,
     MAX_REMOTE_IDLE_TIMEOUT_MS,
     "remote idle session timeout",
   );
-  const maxFailures = requireRemoteBoundedInt(
+  const maxFailures = requireBoundedInt(
     record.maxFailures,
     DEFAULT_REMOTE_MAX_FAILURES,
     MIN_REMOTE_MAX_FAILURES,
     MAX_REMOTE_MAX_FAILURES,
     "remote login failure limit",
   );
-  const lockoutMs = requireRemoteBoundedInt(
+  const lockoutMs = requireBoundedInt(
     record.lockoutMs,
     DEFAULT_REMOTE_LOCKOUT_MS,
     MIN_REMOTE_LOCKOUT_MS,
@@ -405,25 +391,6 @@ export function parseRemoteConfig(raw: string | undefined): RemoteConfig {
     maxFailures,
     lockoutMs,
   });
-}
-
-function requireRemoteBoundedInt(
-  value: unknown,
-  fallback: number,
-  min: number,
-  max: number,
-  what: string,
-): number {
-  if (value === undefined) {
-    return fallback;
-  }
-  if (typeof value !== "number" || !Number.isInteger(value)) {
-    throw configError(`${what} must be an integer`);
-  }
-  if (value < min || value > max) {
-    throw configError(`${what} is out of bounds`);
-  }
-  return value;
 }
 
 /**
@@ -443,23 +410,14 @@ export interface VoiceConfig {
   readonly timeoutMs: number;
 }
 
-export const DEFAULT_VOICE_TIMEOUT_MS = 30_000;
+export { DEFAULT_VOICE_TIMEOUT_MS, MAX_VOICE_TIMEOUT_MS };
 export const MIN_VOICE_TIMEOUT_MS = 1_000;
-export const MAX_VOICE_TIMEOUT_MS = 120_000;
 
 export function parseVoiceConfig(raw: string | undefined): VoiceConfig | null {
   if (raw === undefined) {
     return null;
   }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    throw configError("voice config must be a JSON object");
-  }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    throw configError("voice config must be a JSON object");
-  }
+  const parsed = requireConfigObject(raw, "voice config");
   for (const key of Object.keys(parsed)) {
     if (key !== "profile" && key !== "timeoutMs") {
       throw configError("voice config has an unknown key");
@@ -517,15 +475,7 @@ export function parseTtsConfig(raw: string | undefined): TtsConfig | null {
   if (raw === undefined) {
     return null;
   }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    throw configError("tts config must be a JSON object");
-  }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    throw configError("tts config must be a JSON object");
-  }
+  const parsed = requireConfigObject(raw, "tts config");
   for (const key of Object.keys(parsed)) {
     if (key !== "url" && key !== "speaker" && key !== "timeoutMs") {
       throw configError("tts config has an unknown key");
@@ -593,15 +543,7 @@ export function parseAsrConfig(raw: string | undefined): AsrConfig | null {
   if (raw === undefined) {
     return null;
   }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    throw configError("asr config must be a JSON object");
-  }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    throw configError("asr config must be a JSON object");
-  }
+  const parsed = requireConfigObject(raw, "asr config");
   for (const key of Object.keys(parsed)) {
     if (key !== "url" && key !== "prompt" && key !== "timeoutMs") {
       throw configError("asr config has an unknown key");
@@ -666,15 +608,7 @@ export function parseVisionConfig(
   if (raw === undefined) {
     return null;
   }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    throw configError("vision config must be a JSON object");
-  }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    throw configError("vision config must be a JSON object");
-  }
+  const parsed = requireConfigObject(raw, "vision config");
   for (const key of Object.keys(parsed)) {
     if (
       key !== "url" &&
@@ -1007,6 +941,19 @@ function requireConfigObject(
   return parsed as Record<string, unknown>;
 }
 
+function isBoundedInteger(
+  value: unknown,
+  min: number,
+  max: number,
+): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isInteger(value) &&
+    value >= min &&
+    value <= max
+  );
+}
+
 function boundedInteger(
   value: unknown,
   fallback: number,
@@ -1015,12 +962,7 @@ function boundedInteger(
   what: string,
 ): number {
   if (value === undefined) return fallback;
-  if (
-    typeof value !== "number" ||
-    !Number.isInteger(value) ||
-    value < min ||
-    value > max
-  ) {
+  if (!isBoundedInteger(value, min, max)) {
     throw configError(`${what} is out of bounds`);
   }
   return value;
@@ -1493,15 +1435,7 @@ export function parseModelConfig(raw: string | undefined): ModelConfig | null {
   if (raw === undefined) {
     return null;
   }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    throw configError("model config must be a JSON object");
-  }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    throw configError("model config must be a JSON object");
-  }
+  const parsed = requireConfigObject(raw, "model config");
   const keys = Object.keys(parsed);
   for (const key of keys) {
     if (
@@ -1630,15 +1564,7 @@ export function parseCalendarConfig(
   if (raw === undefined) {
     return null;
   }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    throw configError("calendar config must be a JSON object");
-  }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    throw configError("calendar config must be a JSON object");
-  }
+  const parsed = requireConfigObject(raw, "calendar config");
   const keys = Object.keys(parsed);
   for (const key of keys) {
     if (key !== "selection" && key !== "connector") {
@@ -1850,15 +1776,7 @@ export function parseMemoryConfig(
   if (raw === undefined) {
     return null;
   }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    throw configError("memory config must be a JSON object");
-  }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    throw configError("memory config must be a JSON object");
-  }
+  const parsed = requireConfigObject(raw, "memory config");
   const keys = Object.keys(parsed);
   for (const key of keys) {
     if (
@@ -2048,12 +1966,7 @@ function requireRunnerInt(
   max: number,
   what: string,
 ): number {
-  if (
-    typeof value !== "number" ||
-    !Number.isInteger(value) ||
-    value < min ||
-    value > max
-  ) {
+  if (!isBoundedInteger(value, min, max)) {
     throw configError(what);
   }
   return value;
@@ -2747,15 +2660,7 @@ export function parseAutodispatchConfig(
   trial: TrialConfig | null,
 ): AutodispatchConfig | null {
   if (raw === undefined) return null;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    throw configError("autodispatch config must be a JSON object");
-  }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    throw configError("autodispatch config must be a JSON object");
-  }
+  const parsed = requireConfigObject(raw, "autodispatch config");
   const allowed = [
     "enabled",
     "workspaceAlias",
@@ -2773,7 +2678,7 @@ export function parseAutodispatchConfig(
   if (Object.keys(parsed).some((key) => !allowed.includes(key))) {
     throw configError("autodispatch config has an unknown key");
   }
-  const rec = parsed as Record<string, unknown>;
+  const rec = parsed;
   if (typeof rec.enabled !== "boolean") {
     throw configError("autodispatch enabled flag is invalid");
   }
@@ -2893,15 +2798,7 @@ export function parseTrialConfig(raw: string | undefined): TrialConfig | null {
   if (raw === undefined) {
     return null;
   }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    throw configError("trial config must be a JSON object");
-  }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    throw configError("trial config must be a JSON object");
-  }
+  const parsed = requireConfigObject(raw, "trial config");
   const keys = Object.keys(parsed);
   for (const key of keys) {
     if (

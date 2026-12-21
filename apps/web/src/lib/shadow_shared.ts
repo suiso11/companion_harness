@@ -1,39 +1,39 @@
-// Shadow (AV trial deliberation) shared pure state (no DOM): moved from the
-// legacy `apps/server/src/ui/shadow_panel.ts` so the native Svelte ShadowPanel
-// and the legacy DOM panel share ONE guard/label source of truth (no
-// re-implementation divergence). Pure guards + labels only — no HTTP, no
-// document access.
+// Shadow (AV trial deliberation) shared pure state (no DOM): guards and
+// labels for the native Svelte ShadowPanel. Pure guards + labels only — no
+// HTTP, no document access.
+
+import type { ShadowJobView } from "@companion/contracts";
+import { isRecord, textOf as sharedTextOf } from "./view_shared.js";
+
+export { isRecord };
 
 /** Minimal structural views of the ACTUAL shadow HTTP DTOs. */
-export interface ShadowJobItem {
-  readonly id: string;
-  readonly scope: string;
-  readonly kind: string;
-  readonly status: string;
-  readonly policyCode: string | null;
-  readonly holdReason: string | null;
-  readonly failCode: string | null;
-  readonly version: number;
-}
+export type ShadowJobItem = Pick<ShadowJobView, "id" | "scope" | "version"> & {
+  kind: string;
+  status: string;
+  policyCode: string | null;
+  holdReason: string | null;
+  failCode: string | null;
+};
 
-export interface ShadowModelDecision {
-  readonly decision: string;
-  readonly evidenceIds: readonly string[];
-  readonly reason: string;
-  readonly proposedAction: {
-    readonly kind: string;
-    readonly summary: string;
-    readonly taskDraft?: {
-      readonly title: string;
-      readonly body?: string;
-      readonly deadline?: string;
+type ShadowModelDecision = {
+  decision: string;
+  evidenceIds: readonly string[];
+  reason: string;
+  proposedAction: {
+    kind: string;
+    summary: string;
+    taskDraft?: {
+      title: string;
+      body?: string;
+      deadline?: string;
     };
   } | null;
-  readonly completion: string;
-  readonly stopConditions: readonly string[];
-  readonly uncertainty: string;
-  readonly counterargument: string;
-}
+  completion: string;
+  stopConditions: readonly string[];
+  uncertainty: string;
+  counterargument: string;
+};
 
 export const TERMINAL_JOB = new Set([
   "completed",
@@ -99,11 +99,7 @@ export const ACTION_KIND_TEXT: Record<string, string> = {
 };
 
 export function textOf(map: Record<string, string>, key: string): string {
-  return map[key] ?? "不明";
-}
-
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
+  return sharedTextOf(map, key, "不明");
 }
 
 export function isJobItem(value: unknown): value is ShadowJobItem {

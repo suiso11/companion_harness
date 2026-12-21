@@ -3,7 +3,7 @@
 // TTS playback is interrupted (barge-in) when the user starts speaking.
 //
 // /api/transcribe and /api/speech are mocked here because the local engines
-// are opt-in deployments; everything else (getUserMedia, ScriptProcessor,
+// are opt-in deployments; everything else (getUserMedia, AudioWorklet,
 // detector, Web Audio playback, run cancellation) is real.
 
 import { mkdtempSync, writeFileSync } from "node:fs";

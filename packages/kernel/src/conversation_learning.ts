@@ -11,6 +11,7 @@
 // tool registration in this module. The only approval surface is the
 // operator CLI (apps/server/src/learning_cli.ts).
 
+import { countCodePoints } from "@companion/contracts";
 import type Database from "better-sqlite3";
 import { canonicalJsonString, generateId, sha256Hex } from "./canonical.js";
 import { RepositoryValidationError } from "./errors.js";
@@ -147,10 +148,6 @@ function requireRunId(value: unknown): string {
 
 function requireTurnId(value: unknown): string {
   return requireRunId(value);
-}
-
-function countCodePoints(value: string): number {
-  return Array.from(value).length;
 }
 
 function requireText(

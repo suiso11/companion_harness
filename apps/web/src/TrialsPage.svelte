@@ -1,8 +1,7 @@
 <script lang="ts">
-// PR-5 native trials page (port of the legacy TrialPanel in
-// `apps/server/src/ui/client.ts` ~TrialPanel, markup from `ui/page.ts`).
+// PR-5 native trials page.
 //
-// Same public API + DOM ids as the legacy panel: the session's staged trial
+// Same public API + DOM ids as the original panel: the session's staged trial
 // proposals are listed with their FROZEN staged snapshot, and Approve /
 // Expire exist ONLY for a staged+bound proposal (decisionVisible), by
 // explicit button press with op-status feedback. Reads never approve.
@@ -871,8 +870,8 @@ $effect(() => {
 
 <ChatPage activePath="/trials" chatSurface={false}>
   {#snippet children()}
-{#await import("./lib/AutonomyPausedBanner.svelte") then banner}
-  <svelte:component this={banner.default} />
+{#await import("./lib/AutonomyPausedBanner.svelte") then { default: AutonomyPausedBanner }}
+  <AutonomyPausedBanner />
 {/await}
 
 <div class="trials-page">

@@ -1,34 +1,20 @@
-// AV03 conversation-proposal shared pure state (no DOM): moved from the
-// legacy `apps/server/src/ui/proposal_panel.ts` so the native Svelte
-// ProposalsPanel and the legacy DOM panel share ONE guard/label source of
-// truth (no re-implementation divergence). Pure guards + labels only — no
-// HTTP, no document access.
+// AV03 conversation-proposal shared pure state (no DOM): guards and labels
+// for the native Svelte ProposalsPanel. Pure guards + labels only — no HTTP,
+// no document access.
 
-export interface ProposalView {
-  readonly id: string;
-  readonly sessionId: string;
-  readonly scope: string;
-  readonly target: "purpose" | "task";
-  readonly draftKind: string;
-  readonly purposeKind: string | null;
-  readonly taskKind: string | null;
-  readonly sourceQuote: string;
-  readonly interpretation: string;
-  readonly sourceKind: "model";
-  readonly sourceTurnId: string;
-  readonly sourceRunId: string;
-  readonly parentPurposeId: string | null;
-  readonly expectedParentVersion: number | null;
-  readonly status: "pending" | "accepted" | "rejected";
-  readonly version: number;
-  readonly acceptedTargetId: string | null;
-  readonly createdAt: number;
-  readonly updatedAt: number;
-}
+import type { ConversationProposalView } from "@companion/contracts";
+import { isRecord, readCursor, readHasMore, textOf } from "./view_shared.js";
 
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}
+export { isRecord, readCursor, readHasMore, textOf };
+
+export type ProposalView = Omit<
+  ConversationProposalView,
+  "draftKind" | "purposeKind" | "taskKind"
+> & {
+  draftKind: string;
+  purposeKind: string | null;
+  taskKind: string | null;
+};
 
 export function isProposalView(value: unknown): value is ProposalView {
   if (!isRecord(value)) return false;
@@ -67,17 +53,6 @@ export function readItems(body: unknown): ProposalView[] {
   return items.filter(isProposalView);
 }
 
-/** Opaque older-page cursor (null when the server has no older page). */
-export function readCursor(body: unknown): string | null {
-  if (!isRecord(body)) return null;
-  return typeof body.nextCursor === "string" ? body.nextCursor : null;
-}
-
-export function readHasMore(body: unknown): boolean {
-  if (!isRecord(body)) return false;
-  return body.hasMore === true;
-}
-
 /** ALL owned pending drafts (never page-limited); -1 when unknown. */
 export function readPendingCount(body: unknown): number {
   if (!isRecord(body)) return -1;
@@ -101,7 +76,3 @@ export const STATUS_TEXT: Record<string, string> = {
   accepted: "採用済み",
   rejected: "見送り",
 };
-
-export function textOf(map: Record<string, string>, key: string): string {
-  return map[key] ?? key;
-}

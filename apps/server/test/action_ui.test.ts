@@ -17,7 +17,7 @@ import {
   isStoredCitationLabel,
   parseCancelRunStatus,
   receiptOutcomeText,
-} from "../src/ui/reducer.js";
+} from "../../web/src/lib/reducer.js";
 
 const BASE: ActionCardInput = {
   status: "pending",

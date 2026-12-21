@@ -1,51 +1,23 @@
-// AV04 learning shared pure state (no DOM): moved from the legacy
-// `apps/server/src/ui/learning_panel.ts` so the native Svelte LearningPanel
-// and the legacy DOM panel share ONE guard/label source of truth (no
-// re-implementation divergence). Pure guards + labels only — no HTTP, no
-// document access.
+// AV04 learning shared pure state (no DOM): guards and labels for the native
+// Svelte LearningPanel. Pure guards + labels only — no HTTP, no document
+// access.
 
-export interface EvidenceCounts {
-  readonly supports: number;
-  readonly refutes: number;
-  readonly neutral: number;
-}
+import type {
+  LearningEvidenceCounts,
+  LearningEvidenceView,
+  LearningHypothesisView,
+} from "@companion/contracts";
+import {
+  isRecord,
+  readCursor,
+  readHasMore,
+  textOf,
+  UUID_RE,
+} from "./view_shared.js";
 
-export interface HypothesisView {
-  readonly id: string;
-  readonly sessionId: string;
-  readonly scope: string;
-  readonly kind: string;
-  readonly statement: string;
-  readonly status: "open" | "supported" | "refuted" | "retired";
-  readonly version: number;
-  readonly origin: "human" | "model";
-  readonly staged: boolean;
-  readonly needsReevaluation: boolean;
-  readonly evidenceCounts: EvidenceCounts;
-  readonly createdAt: number;
-  readonly updatedAt: number;
-}
+export { isRecord, readCursor, readHasMore, textOf, UUID_RE };
 
-export interface EvidenceView {
-  readonly id: string;
-  readonly hypothesisId: string;
-  readonly sessionId: string;
-  readonly polarity: "supports" | "refutes" | "neutral";
-  readonly sourceKind:
-    | "shadow_job"
-    | "conversation_proposal"
-    | "action_receipt"
-    | "task_event";
-  readonly sourceId: string;
-  readonly note: string | null;
-  readonly createdAt: number;
-}
-
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}
-
-function isCounts(value: unknown): value is EvidenceCounts {
+function isCounts(value: unknown): value is LearningEvidenceCounts {
   if (!isRecord(value)) return false;
   return (
     Number.isInteger(value.supports) &&
@@ -56,6 +28,8 @@ function isCounts(value: unknown): value is EvidenceCounts {
     (value.neutral as number) >= 0
   );
 }
+
+export type HypothesisView = LearningHypothesisView;
 
 export function isHypothesisView(value: unknown): value is HypothesisView {
   if (!isRecord(value)) return false;
@@ -79,7 +53,9 @@ export function isHypothesisView(value: unknown): value is HypothesisView {
   );
 }
 
-export function isEvidenceView(value: unknown): value is EvidenceView {
+export type EvidenceView = LearningEvidenceView;
+
+function isEvidenceView(value: unknown): value is EvidenceView {
   if (!isRecord(value)) return false;
   return (
     typeof value.id === "string" &&
@@ -112,21 +88,6 @@ export function readEvidence(body: unknown): EvidenceView[] {
   return items.filter(isEvidenceView);
 }
 
-/** Opaque older-page cursor (null when the server has no older page). */
-export function readCursor(body: unknown): string | null {
-  if (!isRecord(body)) return null;
-  return typeof body.nextCursor === "string" ? body.nextCursor : null;
-}
-
-export function readHasMore(body: unknown): boolean {
-  if (!isRecord(body)) return false;
-  return body.hasMore === true;
-}
-
-/** Strict UUID v4 shape (client-side pre-freeze validation only). */
-export const UUID_RE =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-
 export const KIND_TEXT: Record<string, string> = {
   method: "方法",
   hypothesis: "仮説",
@@ -151,15 +112,3 @@ export const SOURCE_TEXT: Record<string, string> = {
   action_receipt: "実行記録",
   task_event: "作業履歴",
 };
-
-/** Existing section that owns the source row (legacy shell scroll target). */
-export const SOURCE_SECTION: Record<string, string> = {
-  shadow_job: "shadow",
-  conversation_proposal: "proposals",
-  action_receipt: "autonomy",
-  task_event: "autonomy",
-};
-
-export function textOf(map: Record<string, string>, key: string): string {
-  return map[key] ?? key;
-}

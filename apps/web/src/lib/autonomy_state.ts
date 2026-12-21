@@ -1,9 +1,7 @@
 // AV autonomy panel state decisions (DOM-free, unit-tested).
 //
-// The browser panel (`client.ts`) renders plain DOM and cannot run under
-// node, so every branchable autonomy-panel decision lives here as a pure
-// function pinned by `test/autonomy_state.test.ts`. DOM code must call
-// these instead of inlining the decision.
+// The Svelte autonomy panel calls these pure decisions instead of inlining
+// them, so the branches stay pinned by `apps/web/test/autonomy_state.test.ts`.
 
 /** Global stop-control mutation path (session-independent). */
 export const AUTONOMY_CONTROL_ENDPOINT = "/api/autonomy/control";

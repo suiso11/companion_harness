@@ -1,5 +1,5 @@
-// AV autonomy panel state decisions: pure DOM-free helpers the browser
-// panel calls instead of inlining the branch. No DOM, no network.
+// AV autonomy panel state decisions: pure DOM-free helpers the Svelte panel
+// calls instead of inlining the branch. No DOM, no network.
 
 import { describe, expect, it } from "vitest";
 import {
@@ -7,7 +7,7 @@ import {
   retryRefreshesControl,
   revalidateConflictArm,
   shouldResetConflictArm,
-} from "../src/ui/autonomy_state.js";
+} from "../src/lib/autonomy_state.js";
 
 describe("autonomy panel state decisions", () => {
   it("refreshes global control after retrying its mutation", () => {

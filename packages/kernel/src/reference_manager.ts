@@ -47,10 +47,7 @@ import {
   createExpandedLinkGraphBudget,
   MAX_EXPANDED_LINK_GRAPH_BYTES,
   MAX_SNIPPET_CODE_POINTS,
-  parseRunEventPayload,
-  ReferencePresentedPayloadSchema,
   ReferenceTitleSchema,
-  RUN_EVENT_SCHEMA_VERSION,
   SnapshotBodySchema,
   SourceRevisionSchema,
   serializeExpandedLinkGraphEntry,
@@ -60,7 +57,7 @@ import {
   WebTitleSchema,
 } from "@companion/contracts";
 import type Database from "better-sqlite3";
-import { generateId, isUuidV4, sha256Hex } from "./canonical.js";
+import { generateId, sha256Hex, withImmediateTx } from "./canonical.js";
 import {
   InvalidReferenceError,
   KernelStorageError,
@@ -69,6 +66,11 @@ import {
   RepositoryNotFoundError,
   RepositoryValidationError,
 } from "./errors.js";
+import {
+  requireUuidV4 as requireId,
+  truncateCodePoints,
+} from "./kernel_validation.js";
+import { appendEventInTx } from "./run_events.js";
 
 /* ------------------------------------------------------------------ */
 /* Observation (ephemeral, never persisted as-is)                        */
@@ -236,29 +238,6 @@ function nowMs(input?: number): number {
   return now;
 }
 
-function requireId(id: unknown, what: string): string {
-  if (!isUuidV4(id)) {
-    throw new RepositoryValidationError(`${what} must be a UUID v4`);
-  }
-  return id;
-}
-
-function withImmediate<T>(db: Database.Database, fn: () => T): T {
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    const out = fn();
-    db.exec("COMMIT");
-    return out;
-  } catch (error) {
-    try {
-      db.exec("ROLLBACK");
-    } catch {
-      // Best effort: the original error carries the failure.
-    }
-    throw error;
-  }
-}
-
 function normalizeObservation(raw: ResourceObservation): {
   connectorInstanceId: string;
   canonicalKey: string;
@@ -412,7 +391,7 @@ function normalizeObservationLinks(
  * Defensive aggregate 256KiB graph preflight (exact contracts framing).
  *
  * Runs on the RAW observations BEFORE any normalization copies and BEFORE
- * `withImmediate` (hence before any resource/title/allocator/graph/ref/
+ * `withImmediateTx` (hence before any resource/title/allocator/graph/ref/
  * set/event persistence). The flattened batch graph covers ALL observations
  * in the call in presentation order (observation order, link order within
  * each observation); ordinal is index+1 within each observation; repeated
@@ -559,8 +538,7 @@ export function deriveSnippet(
 ): string {
   const source =
     normalizedText.length > 0 ? normalizedText : (title ?? canonicalKey);
-  const points = Array.from(source).slice(0, MAX_SNIPPET_CODE_POINTS);
-  const snippet = points.join("");
+  const snippet = truncateCodePoints(source, MAX_SNIPPET_CODE_POINTS);
   if (countCodePoints(snippet) < 1) {
     return canonicalKey;
   }
@@ -682,46 +660,6 @@ interface RawRun {
   event_seq: number;
 }
 
-function appendPresentedInTx(
-  db: Database.Database,
-  runId: string,
-  prevSeq: number,
-  payload: {
-    setId: string;
-    referenceId: string;
-    ordinal: number;
-    snapshotId: string;
-    resourceId: string;
-  },
-  now: number,
-): number {
-  const valid = ReferencePresentedPayloadSchema.parse(payload);
-  // Reuse the guarded allocator: bump event_seq only from the expected
-  // predecessor so concurrent appends roll back instead of forking seqs.
-  const next = prevSeq + 1;
-  const moved = db
-    .prepare("UPDATE runs SET event_seq = ? WHERE id = ? AND event_seq = ?")
-    .run(next, runId, prevSeq);
-  if (moved.changes !== 1) {
-    throw new KernelStorageError(
-      "kernel_concurrent_conflict",
-      "concurrent event append conflict; retry the transition",
-    );
-  }
-  const checked = parseRunEventPayload("reference.presented", valid);
-  db.prepare(
-    "INSERT INTO run_events (run_id, seq, schema_version, type, payload, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-  ).run(
-    runId,
-    next,
-    RUN_EVENT_SCHEMA_VERSION,
-    "reference.presented",
-    JSON.stringify(checked),
-    now,
-  );
-  return next;
-}
-
 export function createReferenceManager(db: Database.Database) {
   function ensureMarkdownConnectorInstance(
     displayName: string,
@@ -756,7 +694,7 @@ export function createReferenceManager(db: Database.Database) {
       options.configFingerprint === undefined
         ? undefined
         : requireConfigFingerprint(options.configFingerprint);
-    return withImmediate(db, () => {
+    return withImmediateTx(db, () => {
       const existing = db
         .prepare(
           "SELECT id, kind, display_name, config_json, created_at FROM connector_instances WHERE kind = 'markdown' AND display_name = ?",
@@ -892,7 +830,7 @@ export function createReferenceManager(db: Database.Database) {
       throw new RepositoryValidationError("account must be 1..512 chars");
     }
     const now = nowMs(options.now);
-    return withImmediate(db, () => {
+    return withImmediateTx(db, () => {
       const existing = db
         .prepare(
           "SELECT id, kind, display_name, config_json, created_at FROM connector_instances WHERE kind = 'calendar' AND display_name = ?",
@@ -998,7 +936,7 @@ export function createReferenceManager(db: Database.Database) {
       );
     }
     const now = nowMs(options.now);
-    return withImmediate(db, () => {
+    return withImmediateTx(db, () => {
       const existing = db
         .prepare(
           "SELECT id, kind, display_name, config_json, created_at FROM connector_instances WHERE kind = 'web' AND display_name = ?",
@@ -1189,7 +1127,7 @@ export function createReferenceManager(db: Database.Database) {
     const now = nowMs(options.now);
     // Defensive aggregate graph preflight FIRST: exact 256KiB budget over
     // the flattened batch graph on RAW inputs, before any normalization
-    // copies and before withImmediate (hence before any resource/title/
+    // copies and before withImmediateTx (hence before any resource/title/
     // allocator/graph/ref/set/event persistence). Overflow throws
     // output_too_large with zero DB changes.
     assertLinkGraphBudget(observations);
@@ -1197,7 +1135,7 @@ export function createReferenceManager(db: Database.Database) {
     // persistence stay inside so a cancelled Run discards even validation
     // side effects: nothing is written before the running recheck.
     const normalized = observations.map(normalizeObservation);
-    return withImmediate(db, () => {
+    return withImmediateTx(db, () => {
       const row = db
         .prepare(
           "SELECT id, session_id, status, event_seq FROM runs WHERE id = ?",
@@ -1530,10 +1468,11 @@ export function createReferenceManager(db: Database.Database) {
       }
       // One structural reference.presented event per presented reference.
       for (const entry of ordered) {
-        eventSeq = appendPresentedInTx(
+        eventSeq = appendEventInTx(
           db,
           run,
           eventSeq,
+          "reference.presented",
           {
             setId,
             referenceId: entry.referenceId,
@@ -1564,7 +1503,7 @@ export function createReferenceManager(db: Database.Database) {
     for (const id of ids) {
       requireId(id, "referenceId");
     }
-    return withImmediate(db, () => {
+    return withImmediateTx(db, () => {
       const row = db
         .prepare(
           "SELECT id, session_id, status, event_seq FROM runs WHERE id = ?",
@@ -1673,10 +1612,11 @@ export function createReferenceManager(db: Database.Database) {
       }
       let eventSeq = row.event_seq;
       for (const entry of ordered) {
-        eventSeq = appendPresentedInTx(
+        eventSeq = appendEventInTx(
           db,
           run,
           eventSeq,
+          "reference.presented",
           {
             setId,
             referenceId: entry.referenceId,

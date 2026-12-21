@@ -34,14 +34,12 @@ import {
   RepositoryNotFoundError,
   RepositoryValidationError,
 } from "./errors.js";
+import { requireUuidV4 as requireUuid } from "./kernel_validation.js";
 import {
   derivePolicyTrialGrant,
   type PolicyGrantInput,
   trialWireRelevantPaths,
 } from "./trial_authority.js";
-
-const UUID_V4 =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 const MAX_PLAN_HISTORY_TURNS = 20;
 const MAX_PATHS = 16;
@@ -223,12 +221,6 @@ function nowMs(input?: number): number {
     throw new RepositoryValidationError("now must be integer Unix-ms");
   }
   return now;
-}
-function requireUuid(value: unknown, what: string): string {
-  if (typeof value !== "string" || !UUID_V4.test(value)) {
-    throw new RepositoryValidationError(`${what} must be a UUID v4`);
-  }
-  return value;
 }
 function requireSession(db: Database.Database, sessionId: string): void {
   const row = db.prepare("SELECT id FROM sessions WHERE id=?").get(sessionId);

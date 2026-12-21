@@ -1,11 +1,9 @@
 <script lang="ts">
-// Native port of the AV03 delegation-handoff consumer panel (legacy
-// `apps/server/src/ui/handoff_panel.ts`, markup from `ui/page.ts`).
+// Native AV03 delegation-handoff consumer panel.
 //
-// Same DOM ids / API endpoints / notices as the legacy panel, so the e2e
-// specs run unchanged. The pure guards/labels/state types are SHARED with
-// the legacy panel via `lib/handoff_shared.ts` (one source of truth); only
-// the imperative DOM rendering becomes Svelte runes.
+// Same DOM ids / API endpoints / notices as the original panel, so the e2e
+// specs run unchanged. Pure guards/labels/state types live in
+// `lib/handoff_shared.ts`.
 //
 // Boundaries preserved exactly (pinned by regressions):
 // - Handoffs are HUMAN-DRIVEN records only: every create/dispatch/report/

@@ -64,6 +64,7 @@
 //   `aborted_foreground` without pretending a model decision was made.
 
 import {
+  countCodePoints,
   type ShadowDecision,
   ShadowFailCodeSchema,
   ShadowHoldReasonSchema,
@@ -79,8 +80,8 @@ import type Database from "better-sqlite3";
 import {
   generateId,
   IDEMPOTENCY_OPERATIONS,
-  isUuidV4,
   requestHash,
+  withImmediateTx,
 } from "./canonical.js";
 import {
   IdempotencyConflictError,
@@ -88,6 +89,14 @@ import {
   RepositoryNotFoundError,
   RepositoryValidationError,
 } from "./errors.js";
+import {
+  readStoredIdempotency,
+  writeStoredIdempotency,
+} from "./kernel_idempotency.js";
+import {
+  requireUuidV4 as requireId,
+  requireIdempotencyKey as requireKey,
+} from "./kernel_validation.js";
 
 /** CAS version mismatch on a shadow job mutation (409). */
 export class ShadowVersionConflictError extends KernelStorageError {
@@ -259,13 +268,6 @@ function parseOrValidation<T>(fn: () => T, what: string): T {
   }
 }
 
-function requireKey(key: unknown): string {
-  if (!isUuidV4(key)) {
-    throw new RepositoryValidationError("Idempotency-Key must be a UUID v4");
-  }
-  return (key as string).toLowerCase();
-}
-
 /**
  * True for better-sqlite3 lock-contention failures (`SQLITE_BUSY` /
  * `SQLITE_BUSY_SNAPSHOT`): another connection holds the write lock. The
@@ -278,72 +280,6 @@ function isSqliteBusy(error: unknown): boolean {
     (error as { code?: unknown }).code !== undefined &&
     String((error as { code?: unknown }).code).startsWith("SQLITE_BUSY")
   );
-}
-
-function requireId(id: unknown, what: string): string {
-  if (!isUuidV4(id)) {
-    throw new RepositoryValidationError(`${what} must be a UUID v4`);
-  }
-  return id as string;
-}
-
-function withImmediate<T>(db: Database.Database, fn: () => T): T {
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    const out = fn();
-    db.exec("COMMIT");
-    return out;
-  } catch (error) {
-    try {
-      db.exec("ROLLBACK");
-    } catch {
-      // Best effort: the original error carries the failure.
-    }
-    throw error;
-  }
-}
-
-function toStoredResponse(
-  db: Database.Database,
-  scope: string,
-  key: string,
-): {
-  requestHash: string;
-  responseStatus: number;
-  responseBody: unknown;
-} | null {
-  const row = db
-    .prepare(
-      "SELECT request_hash, response_status, response_body FROM api_idempotency WHERE scope = ? AND key = ?",
-    )
-    .get(scope, key) as
-    | { request_hash: string; response_status: number; response_body: string }
-    | undefined;
-  if (row === undefined) {
-    return null;
-  }
-  return {
-    requestHash: row.request_hash,
-    responseStatus: row.response_status,
-    responseBody: parseOrValidation(
-      () => JSON.parse(row.response_body),
-      "stored idempotency body",
-    ),
-  };
-}
-
-function storeIdempotentResponse(
-  db: Database.Database,
-  scope: string,
-  key: string,
-  hash: string,
-  status: number,
-  body: unknown,
-  now: number,
-): void {
-  db.prepare(
-    "INSERT INTO api_idempotency (scope, key, request_hash, response_status, response_body, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-  ).run(scope, key, hash, status, JSON.stringify(body), now);
 }
 
 function requireSession(db: Database.Database, sessionId: string): void {
@@ -871,8 +807,8 @@ export function requestShadowDeliberation(
     IDEMPOTENCY_OPERATIONS.requestShadowDeliberation.schemaVersion,
     { sessionId: session, scope, reason: reason ?? null },
   );
-  return withImmediate(db, () => {
-    const existing = toStoredResponse(db, idemScope, key);
+  return withImmediateTx(db, () => {
+    const existing = readStoredIdempotency(db, idemScope, key);
     if (existing !== null) {
       if (existing.requestHash !== hash) {
         throw new IdempotencyConflictError(idemScope);
@@ -968,7 +904,7 @@ export function requestShadowDeliberation(
       throw new RepositoryNotFoundError(`shadow job ${jobId} not found`);
     }
     const body = toJobView(row);
-    storeIdempotentResponse(db, idemScope, key, hash, 201, body, now);
+    writeStoredIdempotency(db, idemScope, key, hash, 201, body, now);
     return { status: 201, body, replayed: false };
   });
 }
@@ -1251,7 +1187,7 @@ export function claimShadowJob(
   }
   const now = nowMs(options.now);
   try {
-    return withImmediate(db, () => {
+    return withImmediateTx(db, () => {
       const row = assertOwnedJob(db, session, job);
       if (row.version !== options.expectedVersion) {
         throw new ShadowVersionConflictError(
@@ -1516,7 +1452,7 @@ export function buildShadowContext(
     .filter(
       (snippet) =>
         snippet.length >= 1 &&
-        Array.from(snippet).length <= SHADOW_MEMORY_SNIPPET_MAX_CP,
+        countCodePoints(snippet) <= SHADOW_MEMORY_SNIPPET_MAX_CP,
     )
     .slice(0, SHADOW_MEMORY_SNIPPET_CAP)
     .map((snippet, index) => ({ label: `sR${index + 1}`, snippet }));
@@ -1592,7 +1528,7 @@ export function completeShadowJob(
     () => ShadowModelOutputSchema.parse(modelOutput),
     "shadow model output",
   );
-  return withImmediate(db, () => {
+  return withImmediateTx(db, () => {
     const row = assertOwnedJob(db, session, job);
     if (row.version !== options.expectedVersion) {
       throw new ShadowVersionConflictError(
@@ -1942,7 +1878,7 @@ export function holdShadowJob(
   const session = requireId(sessionId, "sessionId");
   const job = requireId(jobId, "jobId");
   const now = nowMs(options.now);
-  return withImmediate(db, () => {
+  return withImmediateTx(db, () => {
     const row = assertOwnedJob(db, session, job);
     if (row.version !== options.expectedVersion) {
       throw new ShadowVersionConflictError(
@@ -1979,7 +1915,7 @@ export function failShadowJob(
   const session = requireId(sessionId, "sessionId");
   const job = requireId(jobId, "jobId");
   const now = nowMs(options.now);
-  return withImmediate(db, () => {
+  return withImmediateTx(db, () => {
     const row = assertOwnedJob(db, session, job);
     if (row.version !== options.expectedVersion) {
       throw new ShadowVersionConflictError(
@@ -2044,7 +1980,7 @@ export function cancelShadowJob(
   const session = requireId(sessionId, "sessionId");
   const job = requireId(jobId, "jobId");
   const now = nowMs(options.now);
-  return withImmediate(db, () => {
+  return withImmediateTx(db, () => {
     const row = assertOwnedJob(db, session, job);
     if (row.version !== options.expectedVersion) {
       throw new ShadowVersionConflictError(

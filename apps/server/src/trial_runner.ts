@@ -51,6 +51,7 @@ import {
   readProcessIdentity,
   type ScopeUnitProps,
 } from "./trial_observer.js";
+import { isRecord } from "./type_guards.js";
 
 /** Stdout framing allowance beyond the frozen budget (one trailing line). */
 export const TRIAL_STDOUT_FRAMING_ALLOWANCE = 4096;
@@ -302,9 +303,7 @@ export function trialPermitDeniedReason(
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
-  if (typeof value !== "object" || value === null || Array.isArray(value))
-    return null;
-  return value as Record<string, unknown>;
+  return isRecord(value) ? value : null;
 }
 
 export class TrialRunner {

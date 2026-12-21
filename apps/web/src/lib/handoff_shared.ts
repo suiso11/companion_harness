@@ -1,50 +1,20 @@
-// Handoff (AV03 delegation record) shared pure state (no DOM): moved from
-// the legacy `apps/server/src/ui/handoff_panel.ts` so the native Svelte
-// HandoffPanel and the legacy DOM panel share ONE guard/label source of
-// truth (no re-implementation divergence). Pure guards + labels only — no
+// Handoff (AV03 delegation record) shared pure state (no DOM): guards and
+// labels for the native Svelte HandoffPanel. Pure guards + labels only — no
 // HTTP, no document access.
 
-export interface HandoffView {
-  readonly id: string;
-  readonly sessionId: string;
-  readonly taskId: string;
-  readonly taskVersion: number;
-  readonly parentPurposeId: string | null;
-  readonly parentPurposeVersion: number | null;
-  readonly target: string;
-  readonly acceptanceCriteria: string[];
-  readonly opScope: "investigate" | "implement";
-  readonly budgetLabel: string | null;
-  readonly boundaries: string[];
-  readonly status:
-    | "prepared"
-    | "dispatched"
-    | "reported"
-    | "verified"
-    | "failed"
-    | "cancelled";
-  readonly version: number;
-  readonly needsReevaluation: boolean;
-  readonly activeAttempt: number;
-  readonly externalRef: string | null;
-  readonly reportEnvironment: "sandbox" | "production" | null;
-  readonly reportSummary: string | null;
-  readonly verificationResults:
-    | {
-        readonly index: number;
-        readonly pass: boolean;
-        readonly evidence: string;
-      }[]
-    | null;
-  readonly supersedesHandoffId: string | null;
-  readonly supersededBy: string | null;
-  readonly createdAt: number;
-  readonly updatedAt: number;
-}
+import type { HandoffView as ContractHandoffView } from "@companion/contracts";
+import {
+  isRecord,
+  readCursor,
+  readHasMore,
+  textOf,
+  UUID_RE,
+} from "./view_shared.js";
 
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}
+export type HandoffView = Omit<ContractHandoffView, "boundaries"> & {
+  boundaries: string[];
+};
+export { isRecord, readCursor, readHasMore, textOf, UUID_RE };
 
 function isStringArray(value: unknown): value is string[] {
   return (
@@ -104,21 +74,6 @@ export function readActiveCount(body: unknown): number | null {
   return typeof body.activeCount === "number" ? body.activeCount : null;
 }
 
-/** Opaque older-page cursor (null when the server has no older page). */
-export function readCursor(body: unknown): string | null {
-  if (!isRecord(body)) return null;
-  return typeof body.nextCursor === "string" ? body.nextCursor : null;
-}
-
-export function readHasMore(body: unknown): boolean {
-  if (!isRecord(body)) return false;
-  return body.hasMore === true;
-}
-
-/** Strict UUID v4 shape (client-side pre-freeze validation only). */
-export const UUID_RE =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-
 export const STATUS_TEXT: Record<string, string> = {
   prepared: "準備中",
   dispatched: "送付済",
@@ -148,7 +103,3 @@ export const CAUSE_TEXT: Record<string, string> = {
   criteria_unmet: "条件未達",
   environment: "環境要因",
 };
-
-export function textOf(map: Record<string, string>, key: string): string {
-  return map[key] ?? key;
-}

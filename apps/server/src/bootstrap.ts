@@ -805,14 +805,13 @@ function notifySupervisor(message: Record<string, unknown>): void {
 
 /**
  * M3 static UI assets (plan §16.1, §16.7) + PR-1 Svelte chat bundle.
- * Best-effort load of the esbuild bundle (`scripts/build-ui.mjs` output,
+ * Best-effort load of the shared stylesheet (`scripts/build-ui.mjs` output,
  * `dist/assets/`) and the Svelte bundle (`apps/web` Vite output,
  * `dist/svelte/`): missing files only mean the asset routes serve 404,
  * never a startup failure. Never logs paths or file contents — only the
  * loaded count.
  */
 export function loadUiAssets(fromDir?: string): {
-  clientJs?: string;
   clientCss?: string;
   svelteJs?: string;
   svelteCss?: string;
@@ -822,17 +821,11 @@ export function loadUiAssets(fromDir?: string): {
     fromDir ??
     join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "assets");
   const assets: {
-    clientJs?: string;
     clientCss?: string;
     svelteJs?: string;
     svelteCss?: string;
     svelteChunks?: Record<string, string>;
   } = {};
-  try {
-    assets.clientJs = readFileSync(join(dir, "client.js"), "utf-8");
-  } catch {
-    // Best effort: the route serves 404 when the bundle was not built.
-  }
   try {
     assets.clientCss = readFileSync(join(dir, "client.css"), "utf-8");
   } catch {
@@ -901,6 +894,49 @@ export function sanitizeStartupErrorStatus(error: unknown): string {
     }
   }
   return "unknown";
+}
+
+/**
+ * Repository intake observer helper: runs `after` synchronously after the
+ * inner call, preserving arguments, receiver, return value and (unless
+ * `bestEffort`) observer-error propagation.
+ */
+function afterRepoCall<
+  K extends
+    | "postMessage"
+    | "postRetry"
+    | "completeRun"
+    | "cancelRun"
+    | "failRun"
+    | "finalizeCancelRequested",
+>(
+  inner: KernelRepository,
+  method: K,
+  after: (
+    out: ReturnType<KernelRepository[K]>,
+    args: Parameters<KernelRepository[K]>,
+  ) => void,
+  bestEffort = false,
+): (
+  ...args: Parameters<KernelRepository[K]>
+) => ReturnType<KernelRepository[K]> {
+  return (...args) => {
+    const call = inner[method] as unknown as (
+      this: KernelRepository,
+      ...callArgs: Parameters<KernelRepository[K]>
+    ) => ReturnType<KernelRepository[K]>;
+    const out = call.call(inner, ...args);
+    if (bestEffort) {
+      try {
+        after(out, args);
+      } catch {
+        // Best effort: the committed operation already returned.
+      }
+    } else {
+      after(out, args);
+    }
+    return out;
+  };
 }
 
 export async function startServer(
@@ -1080,6 +1116,44 @@ export async function startServer(
     ownedActionShutdown = undefined;
     return hook;
   };
+  const clearShutdownTimers = (): void => {
+    clearTrialTimer();
+    clearAutotalkTimer();
+  };
+  const runBestEffortCleanup = async (
+    steps: readonly (() => Promise<void> | void)[],
+  ): Promise<void> => {
+    for (const step of steps) {
+      try {
+        await step();
+      } catch {
+        // Best effort: one failed cleanup step never skips the rest.
+      }
+    }
+  };
+  const shutdownOwnedMcp = async (
+    connector: McpConnector | undefined,
+    timeout?: { readonly event: string; readonly status: string },
+  ): Promise<void> => {
+    if (connector === undefined) return;
+    let stopped = false;
+    try {
+      stopped = await boundedMcpShutdown(connector, mcpShutdownMs);
+    } catch {
+      // The connector's own cleanup is bounded; proceed with close.
+    }
+    if (!stopped && timeout !== undefined) {
+      logger.warn(timeout.event, { status: timeout.status });
+    }
+  };
+  const shutdownOwnedActionBestEffort = async (): Promise<void> => {
+    const hook = takeOwnedActionShutdown();
+    try {
+      await boundedActionShutdown(hook, mcpShutdownMs);
+    } catch {
+      // Best effort.
+    }
+  };
   try {
     // Initial synchronous Calendar composition preflight: frozen selector,
     // config completeness, injected binding/definitions conflicts, and exact
@@ -1154,112 +1228,143 @@ export async function startServer(
     // hint); TEST-namespace env names are rejected. ALL fail closed here,
     // BEFORE ensureDbDir/open/migrations or any DB side effect. Uses the
     // frozen values captured synchronously at startup (see above).
-    const writeProfile = parseRescheduleWriteProfileName(frozenWriteProfile);
-    let writeConnectorHint: RescheduleWriteConnectorHint | null = null;
-    if (writeProfile !== null) {
-      if ((options.actionWriteBinding ?? null) !== null) {
-        throw new ServerConfigError(
-          "reschedule write profile and an injected write binding are mutually exclusive",
-        );
+    // Canonical write-connector validation BEFORE any DB side effect. The
+    // build is pure (no I/O) and owns the EXACT identity rules (non-empty
+    // serverName <= 128 / version <= 64), so an overlong TEST identity fails
+    // here regardless of the transport factory. The production env-allowlist
+    // gate (`assertStdioEnvClosed`, which rejects before spawn) additionally
+    // runs ONLY for the default factory: explicit inert-transport test seams
+    // need no OS env and production is never weakened for them. Fixed redacted
+    // messages only (no env values).
+    const preflightWriteProfile = <Hint>(
+      profileSelected: boolean,
+      params: {
+        readonly rawHint: string | undefined;
+        readonly hasInjectedBinding: () => boolean;
+        readonly actionOptIn: () => boolean;
+        readonly parseHint: (raw: string | undefined) => Hint;
+        readonly assertHintCompatible: (hint: Hint) => void;
+        readonly buildConfig: (options: {
+          readonly connectorInstanceId: string;
+          readonly hint: Hint;
+          readonly testIdentity?: {
+            readonly expectedServerName: string;
+            readonly version: string;
+          };
+        }) => McpConnectorConfig;
+        readonly testIdentity: () =>
+          | {
+              readonly expectedServerName: string;
+              readonly version: string;
+            }
+          | undefined;
+        readonly hasTransportFactory: () => boolean;
+        readonly assertAccountCompatible: (
+          configuredAccount: string | undefined,
+          selectionAccount: string | undefined,
+        ) => void;
+        readonly assertReadonlyPathVisible: (
+          hint: Hint,
+          frozenEnv: Readonly<Record<string, string | undefined>>,
+        ) => void;
+        readonly messages: {
+          readonly exclusiveBinding: string;
+          readonly requiresCalendar: string;
+          readonly requiresActionOptIn: string;
+          readonly invalidHints: string;
+          readonly invalidEnvAllowlist: string;
+          readonly requiresProfile: string;
+        };
+      },
+    ): Hint | null => {
+      if (!profileSelected) {
+        // Hints without the profile selector are never silently adopted or
+        // ignored: fail closed (no connection, no credential read).
+        if (params.rawHint !== undefined) {
+          throw new ServerConfigError(params.messages.requiresProfile);
+        }
+        return null;
+      }
+      if (params.hasInjectedBinding()) {
+        throw new ServerConfigError(params.messages.exclusiveBinding);
       }
       if (calendarConfig === null && calendarBinding === null) {
-        throw new ServerConfigError(
-          "reschedule write profile requires calendar config",
-        );
+        throw new ServerConfigError(params.messages.requiresCalendar);
       }
-      if (
-        config.actions.optIn !== true ||
-        config.actions.writeEnabled !== true
-      ) {
-        throw new ServerConfigError(
-          "reschedule write profile requires action write opt-in",
-        );
+      if (!params.actionOptIn()) {
+        throw new ServerConfigError(params.messages.requiresActionOptIn);
       }
-      writeConnectorHint = parseRescheduleWriteConnectorHint(
-        frozenWriteConnectorHint,
-      );
-      assertRescheduleWriteHintCompatible(writeConnectorHint);
-      // Canonical write-connector validation BEFORE any DB side effect. The
-      // build below is pure (no I/O) and owns the EXACT identity rules
-      // (non-empty serverName <= 128 / version <= 64 — the same validation
-      // the normal composition runs at line ~1043, never a second divergent
-      // rule), so an overlong TEST identity fails here regardless of the
-      // transport factory. The production env-allowlist gate
-      // (`assertStdioEnvClosed`, which rejects before spawn) additionally
-      // runs ONLY for the default factory: explicit inert-transport test
-      // seams (`writeMcpTransportFactory` injected) need no OS env and
-      // production is never weakened for them. Fixed redacted messages only
-      // (no env values).
-      let preflightWriteConfig: ReturnType<
-        typeof buildRescheduleWriteConnectorConfig
-      >;
+      const hint = params.parseHint(params.rawHint);
+      params.assertHintCompatible(hint);
+      let preflightConfig: McpConnectorConfig;
       try {
-        preflightWriteConfig = buildRescheduleWriteConnectorConfig({
+        const testIdentity = params.testIdentity();
+        preflightConfig = params.buildConfig({
           connectorInstanceId: "preflight",
-          hint: writeConnectorHint,
-          ...(options.writeTestIdentity !== undefined
-            ? { testIdentity: options.writeTestIdentity }
-            : {}),
+          hint,
+          ...(testIdentity !== undefined ? { testIdentity } : {}),
         });
       } catch (error) {
         if (error instanceof ServerConfigError) {
           throw error;
         }
-        throw new ServerConfigError(
-          "reschedule write connector hints are invalid",
-        );
+        throw new ServerConfigError(params.messages.invalidHints);
       }
       // P1: the production default stdio factory deterministically requires
       // every platform SDK implicit env name (`STDIO_IMPLICIT_ENV_VARS`) in
-      // the hint allowlist (`assertStdioEnvClosed` rejects before spawn, and
-      // the first approved action would otherwise commit a grant then land a
-      // deterministic `unknown` with no write dispatched). Reject the unusable
-      // production configuration here, BEFORE any DB side effect or write
-      // adoption. Explicit inert-transport test seams
-      // (`writeMcpTransportFactory` injected) skip this: fixtures need no OS
-      // env and production is never weakened for them. Fixed redacted message
-      // only (no env values).
-      if (options.writeMcpTransportFactory === undefined) {
+      // the hint allowlist (`assertStdioEnvClosed` rejects before spawn).
+      if (!params.hasTransportFactory()) {
         try {
-          assertStdioEnvClosed(preflightWriteConfig);
+          assertStdioEnvClosed(preflightConfig);
         } catch (error) {
           if (error instanceof ServerConfigError) {
             throw error;
           }
-          throw new ServerConfigError(
-            "reschedule write connector env allowlist is invalid",
-          );
+          throw new ServerConfigError(params.messages.invalidEnvAllowlist);
         }
       }
       // Fail-closed write-account/selection consistency + custom
-      // readonly-path visibility, BEFORE any DB side effect. Pure string
-      // checks over the frozen startup snapshot and the active selection
-      // (owned config or injected binding): no grant/token file is loaded,
-      // no credential value is inspected, and the manual-env-credential
-      // fork mode needs no new wiring. A mismatch or an invisible custom
-      // readonly path would otherwise surface only as a late per-action
-      // refusal (or a missed collision) behind green readiness.
-      {
-        const writeSelection =
-          calendarConfig !== null
-            ? calendarConfig.selection
-            : calendarBinding?.selection;
-        assertRescheduleWriteAccountCompatible(
-          frozenStartupEnv.M5_RESCHEDULE_ACCOUNT,
-          writeSelection?.account,
-        );
-        assertRescheduleWriteReadonlyPathVisible(
-          writeConnectorHint,
-          frozenStartupEnv,
-        );
-      }
-    } else if (frozenWriteConnectorHint !== undefined) {
-      // Hints without the profile selector are never silently adopted or
-      // ignored: fail closed (no connection, no credential read).
-      throw new ServerConfigError(
-        "reschedule write connector hints require a write profile",
+      // readonly-path visibility, BEFORE any DB side effect: pure string
+      // checks over the frozen startup snapshot and the active selection.
+      const selection =
+        calendarConfig !== null
+          ? calendarConfig.selection
+          : calendarBinding?.selection;
+      params.assertAccountCompatible(
+        frozenStartupEnv.M5_RESCHEDULE_ACCOUNT,
+        selection?.account,
       );
-    }
+      params.assertReadonlyPathVisible(hint, frozenStartupEnv);
+      return hint;
+    };
+    const writeProfile = parseRescheduleWriteProfileName(frozenWriteProfile);
+    const writeConnectorHint: RescheduleWriteConnectorHint | null =
+      preflightWriteProfile(writeProfile !== null, {
+        rawHint: frozenWriteConnectorHint,
+        hasInjectedBinding: () => (options.actionWriteBinding ?? null) !== null,
+        actionOptIn: () =>
+          config.actions.optIn === true && config.actions.writeEnabled === true,
+        parseHint: parseRescheduleWriteConnectorHint,
+        assertHintCompatible: assertRescheduleWriteHintCompatible,
+        buildConfig: buildRescheduleWriteConnectorConfig,
+        testIdentity: () => options.writeTestIdentity,
+        hasTransportFactory: () =>
+          options.writeMcpTransportFactory !== undefined,
+        assertAccountCompatible: assertRescheduleWriteAccountCompatible,
+        assertReadonlyPathVisible: assertRescheduleWriteReadonlyPathVisible,
+        messages: {
+          exclusiveBinding:
+            "reschedule write profile and an injected write binding are mutually exclusive",
+          requiresCalendar: "reschedule write profile requires calendar config",
+          requiresActionOptIn:
+            "reschedule write profile requires action write opt-in",
+          invalidHints: "reschedule write connector hints are invalid",
+          invalidEnvAllowlist:
+            "reschedule write connector env allowlist is invalid",
+          requiresProfile:
+            "reschedule write connector hints require a write profile",
+        },
+      });
     // M6 host-owned dedicated create profile (normal `pnpm start`
     // selection): `M6_CALENDAR_CREATE_PROFILE=google-create` together with
     // `M6_CREATE_CONNECTOR_JSON` stdio hints composes the SEPARATE create
@@ -1271,84 +1376,36 @@ export async function startServer(
     // compositions (no createEnabled, no binding) never reach here. ALL
     // fail closed BEFORE any DB side effect.
     const createProfile = parseCreateWriteProfileName(frozenCreateProfile);
-    let createConnectorHint: CreateWriteConnectorHint | null = null;
-    if (createProfile !== null) {
-      if ((options.actionCreateBinding ?? null) !== null) {
-        throw new ServerConfigError(
-          "create write profile and an injected create binding are mutually exclusive",
-        );
-      }
-      if (calendarConfig === null && calendarBinding === null) {
-        throw new ServerConfigError(
-          "create write profile requires calendar config",
-        );
-      }
-      if (
-        config.actions.optIn !== true ||
-        config.actions.writeEnabled !== true ||
-        config.actions.createEnabled !== true
-      ) {
-        throw new ServerConfigError(
-          "create write profile requires action create opt-in",
-        );
-      }
-      createConnectorHint = parseCreateWriteConnectorHint(
-        frozenCreateConnectorHint,
-      );
-      assertCreateWriteHintCompatible(createConnectorHint);
-      try {
-        buildCreateWriteConnectorConfig({
-          connectorInstanceId: "preflight",
-          hint: createConnectorHint,
-          ...(options.createTestIdentity !== undefined
-            ? { testIdentity: options.createTestIdentity }
-            : {}),
-        });
-      } catch (error) {
-        if (error instanceof ServerConfigError) {
-          throw error;
-        }
-        throw new ServerConfigError("create write connector hints are invalid");
-      }
-      if (options.createMcpTransportFactory === undefined) {
-        try {
-          assertStdioEnvClosed(
-            buildCreateWriteConnectorConfig({
-              connectorInstanceId: "preflight",
-              hint: createConnectorHint,
-              ...(options.createTestIdentity !== undefined
-                ? { testIdentity: options.createTestIdentity }
-                : {}),
-            }),
-          );
-        } catch (error) {
-          if (error instanceof ServerConfigError) {
-            throw error;
-          }
-          throw new ServerConfigError(
+    const createConnectorHint: CreateWriteConnectorHint | null =
+      preflightWriteProfile(createProfile !== null, {
+        rawHint: frozenCreateConnectorHint,
+        hasInjectedBinding: () =>
+          (options.actionCreateBinding ?? null) !== null,
+        actionOptIn: () =>
+          config.actions.optIn === true &&
+          config.actions.writeEnabled === true &&
+          config.actions.createEnabled === true,
+        parseHint: parseCreateWriteConnectorHint,
+        assertHintCompatible: assertCreateWriteHintCompatible,
+        buildConfig: buildCreateWriteConnectorConfig,
+        testIdentity: () => options.createTestIdentity,
+        hasTransportFactory: () =>
+          options.createMcpTransportFactory !== undefined,
+        assertAccountCompatible: assertCreateWriteAccountCompatible,
+        assertReadonlyPathVisible: assertCreateWriteReadonlyPathVisible,
+        messages: {
+          exclusiveBinding:
+            "create write profile and an injected create binding are mutually exclusive",
+          requiresCalendar: "create write profile requires calendar config",
+          requiresActionOptIn:
+            "create write profile requires action create opt-in",
+          invalidHints: "create write connector hints are invalid",
+          invalidEnvAllowlist:
             "create write connector env allowlist is invalid",
-          );
-        }
-      }
-      {
-        const createSelection =
-          calendarConfig !== null
-            ? calendarConfig.selection
-            : calendarBinding?.selection;
-        assertCreateWriteAccountCompatible(
-          frozenStartupEnv.M5_RESCHEDULE_ACCOUNT,
-          createSelection?.account,
-        );
-        assertCreateWriteReadonlyPathVisible(
-          createConnectorHint,
-          frozenStartupEnv,
-        );
-      }
-    } else if (frozenCreateConnectorHint !== undefined) {
-      throw new ServerConfigError(
-        "create write connector hints require a create profile",
-      );
-    }
+          requiresProfile:
+            "create write connector hints require a create profile",
+        },
+      });
     // M6 injected create-binding static shape preflight: when the explicit
     // config triple (optIn + writeEnabled + createEnabled) is on, a
     // non-null `actionCreateBinding` must supply EXACTLY ONE of a `port` or
@@ -1597,28 +1654,20 @@ export async function startServer(
       service: MemoryService,
     ): KernelRepository => ({
       ...inner,
-      postMessage: (...args) => {
-        const out = inner.postMessage(...args);
+      postMessage: afterRepoCall(inner, "postMessage", () => {
         service.notifyForeground();
-        return out;
-      },
-      postRetry: (...args) => {
-        const out = inner.postRetry(...args);
+      }),
+      postRetry: afterRepoCall(inner, "postRetry", () => {
         service.notifyForeground();
-        return out;
-      },
-      completeRun: (...args) => {
-        const out = inner.completeRun(...args);
+      }),
+      completeRun: afterRepoCall(inner, "completeRun", (out, args) => {
         if (out.applied) {
           service.onRunCompleted(args[0]);
         }
-        return out;
-      },
-      cancelRun: (...args) => {
-        const out = inner.cancelRun(...args);
+      }),
+      cancelRun: afterRepoCall(inner, "cancelRun", () => {
         service.notifyForeground();
-        return out;
-      },
+      }),
     });
     // Conversation learning is independent of remind. It wraps the final
     // gated repo so durable completion triggers reflection even when no
@@ -1628,13 +1677,11 @@ export async function startServer(
       service: LearningService,
     ): KernelRepository => ({
       ...inner,
-      completeRun: (...args) => {
-        const out = inner.completeRun(...args);
+      completeRun: afterRepoCall(inner, "completeRun", (out, args) => {
         if (out.applied) {
           service.onRunCompleted(args[0]);
         }
-        return out;
-      },
+      }),
     });
     /**
      * Auto-dispatch intake wrapper: observes the SAME durable completion as
@@ -1646,40 +1693,35 @@ export async function startServer(
       service: AutodispatchService,
     ): KernelRepository => ({
       ...inner,
-      postMessage: (...args) => {
-        const out = inner.postMessage(...args);
-        try {
+      postMessage: afterRepoCall(
+        inner,
+        "postMessage",
+        () => {
           service.notifyForeground();
-        } catch {
-          // Best effort: the message already committed.
-        }
-        return out;
-      },
-      postRetry: (...args) => {
-        const out = inner.postRetry(...args);
-        try {
+        },
+        true,
+      ),
+      postRetry: afterRepoCall(
+        inner,
+        "postRetry",
+        () => {
           service.notifyForeground();
-        } catch {
-          // Best effort: the retry already committed.
-        }
-        return out;
-      },
-      cancelRun: (...args) => {
-        const out = inner.cancelRun(...args);
-        try {
+        },
+        true,
+      ),
+      cancelRun: afterRepoCall(
+        inner,
+        "cancelRun",
+        () => {
           service.notifyForeground();
-        } catch {
-          // Best effort: the cancel already committed.
-        }
-        return out;
-      },
-      completeRun: (...args) => {
-        const out = inner.completeRun(...args);
+        },
+        true,
+      ),
+      completeRun: afterRepoCall(inner, "completeRun", (out, args) => {
         if (out.applied) {
           service.onRunCompleted(args[0]);
         }
-        return out;
-      },
+      }),
     });
     /**
      * Shadow priority wrapper (server-owned): accepted foreground work
@@ -1695,15 +1737,14 @@ export async function startServer(
       service: ReflectService,
     ): KernelRepository => ({
       ...inner,
-      failRun: (...args) => {
-        const out = inner.failRun(...args);
-        try {
+      failRun: afterRepoCall(
+        inner,
+        "failRun",
+        (_out, args) => {
           service.onRunSettled(args[0]);
-        } catch {
-          // Best effort: the failure already committed.
-        }
-        return out;
-      },
+        },
+        true,
+      ),
     });
 
     const wrapRepoWithShadowPriority = (
@@ -1711,60 +1752,54 @@ export async function startServer(
       service: ShadowService,
     ): KernelRepository => ({
       ...inner,
-      postMessage: (...args) => {
-        const out = inner.postMessage(...args);
-        try {
+      postMessage: afterRepoCall(
+        inner,
+        "postMessage",
+        () => {
           service.notifyForeground();
-        } catch {
-          // Best effort: the message already committed.
-        }
-        return out;
-      },
-      postRetry: (...args) => {
-        const out = inner.postRetry(...args);
-        try {
+        },
+        true,
+      ),
+      postRetry: afterRepoCall(
+        inner,
+        "postRetry",
+        () => {
           service.notifyForeground();
-        } catch {
-          // Best effort: the retry already committed.
-        }
-        return out;
-      },
-      cancelRun: (...args) => {
-        const out = inner.cancelRun(...args);
-        try {
+        },
+        true,
+      ),
+      cancelRun: afterRepoCall(
+        inner,
+        "cancelRun",
+        () => {
           service.notifyForeground();
-        } catch {
-          // Best effort: the cancel already committed.
-        }
-        return out;
-      },
-      completeRun: (...args) => {
-        const out = inner.completeRun(...args);
-        try {
+        },
+        true,
+      ),
+      completeRun: afterRepoCall(
+        inner,
+        "completeRun",
+        () => {
           service.onRunSettled();
-        } catch {
-          // Best effort: the completion already committed.
-        }
-        return out;
-      },
-      failRun: (...args) => {
-        const out = inner.failRun(...args);
-        try {
+        },
+        true,
+      ),
+      failRun: afterRepoCall(
+        inner,
+        "failRun",
+        () => {
           service.onRunSettled();
-        } catch {
-          // Best effort: the failure already committed.
-        }
-        return out;
-      },
-      finalizeCancelRequested: (...args) => {
-        const out = inner.finalizeCancelRequested(...args);
-        try {
+        },
+        true,
+      ),
+      finalizeCancelRequested: afterRepoCall(
+        inner,
+        "finalizeCancelRequested",
+        () => {
           service.onRunSettled();
-        } catch {
-          // Best effort: the settlement already committed.
-        }
-        return out;
-      },
+        },
+        true,
+      ),
     });
     // Shared background admission (bootstrap-owned, repo-independent so the
     // gated repository rebuild below can never drop it): at most ONE
@@ -3575,108 +3610,33 @@ export async function startServer(
       // were not yet registered, but remove defensively before rethrowing.
       // Every step is best-effort: the listen error carries the startup
       // failure even when a cleanup step also fails.
-      clearTrialTimer();
-      clearAutotalkTimer();
-      try {
-        if (shadow !== null) {
-          await shadow.stop();
-        }
-      } catch {
-        // Best effort: the listen error carries the startup failure.
-      }
-      try {
-        if (autodispatch !== null) {
-          await autodispatch.stop();
-        }
-      } catch {
-        // Best effort: the listen error carries the startup failure.
-      }
-      if (trialRunner !== null) {
-        try {
-          await trialRunner.shutdown(drainMs);
-        } catch {
-          // Best effort: the listen error carries the startup failure.
-        }
-      }
-      try {
-        if (spontaneous !== null) {
-          await spontaneous.stop();
-        }
-      } catch {
-        // Best effort: the listen error carries the startup failure.
-      }
-      try {
-        if (memory !== null) {
-          await memory.stop();
-        }
-      } catch {
-        // Best effort: the listen error carries the startup failure.
-      }
-      try {
-        if (learning !== null) {
-          await learning.stop();
-        }
-        if (reflect !== null) {
-          await reflect.stop();
-        }
-      } catch {
-        // Best effort: the listen error carries the startup failure.
-      }
-      try {
-        if (notifications !== null) {
-          await notifications.stop();
-        }
-      } catch {
-        // Best effort: the listen error carries the startup failure.
-      }
-      try {
-        if (monitor !== null) {
-          await monitor.stop();
-        }
-      } catch {
-        // Best effort: the listen error carries the startup failure.
-      }
-      // Shared background admission: closed by both service stops above;
-      // clear deferred wakes here so nothing fires after the DB close.
-      try {
-        backgroundResource.shutdown();
-      } catch {
-        // Best effort: the listen error carries the startup failure.
-      }
-      try {
-        if (engine !== undefined) {
-          await engine.shutdown({ drainMs });
-        }
-      } catch {
-        // Best effort: the listen error carries the startup failure.
-      }
-      try {
-        if (ownedMcp !== undefined) {
-          await boundedMcpShutdown(ownedMcp, mcpShutdownMs);
-        }
-      } catch {
-        // Best effort: the listen error carries the startup failure.
-      }
-      try {
-        if (ownedWriteMcp !== undefined) {
-          await boundedMcpShutdown(ownedWriteMcp, mcpShutdownMs);
-        }
-      } catch {
-        // Best effort: the listen error carries the startup failure.
-      }
-      try {
-        if (ownedCreateMcp !== undefined) {
-          await boundedMcpShutdown(ownedCreateMcp, mcpShutdownMs);
-        }
-      } catch {
-        // Best effort: the listen error carries the startup failure.
-      }
-      const ownedListenShutdown = takeOwnedActionShutdown();
-      try {
-        await boundedActionShutdown(ownedListenShutdown, mcpShutdownMs);
-      } catch {
-        // Best effort.
-      }
+      clearShutdownTimers();
+      await runBestEffortCleanup([
+        () => (shadow === null ? undefined : shadow.stop()),
+        () => (autodispatch === null ? undefined : autodispatch.stop()),
+        () =>
+          trialRunner === null ? undefined : trialRunner.shutdown(drainMs),
+        () => (spontaneous === null ? undefined : spontaneous.stop()),
+        () => (memory === null ? undefined : memory.stop()),
+        async () => {
+          if (learning !== null) {
+            await learning.stop();
+          }
+          if (reflect !== null) {
+            await reflect.stop();
+          }
+        },
+        () => (notifications === null ? undefined : notifications.stop()),
+        () => (monitor === null ? undefined : monitor.stop()),
+        // Shared background admission: closed by both service stops above;
+        // clear deferred wakes here so nothing fires after the DB close.
+        () => backgroundResource.shutdown(),
+        () => (engine === undefined ? undefined : engine.shutdown({ drainMs })),
+        () => shutdownOwnedMcp(ownedMcp),
+        () => shutdownOwnedMcp(ownedWriteMcp),
+        () => shutdownOwnedMcp(ownedCreateMcp),
+      ]);
+      await shutdownOwnedActionBestEffort();
       try {
         if (startedListener !== undefined) {
           await new Promise<void>((resolveClose) => {
@@ -3713,8 +3673,7 @@ export async function startServer(
         controls.markDraining();
         // The trial poll timer never runs while draining (checked every
         // tick below and cleared here first).
-        clearTrialTimer();
-        clearAutotalkTimer();
+        clearShutdownTimers();
         const safeReason = sanitizeShutdownReason(reason);
         logger.info("server.draining", { status: safeReason });
         // Stop shadow first: the in-flight gateway call aborts and is
@@ -3821,56 +3780,23 @@ export async function startServer(
         // incoming calendar calls), stop the owned connector inside the
         // backstop budget before the DB close. A budget loss never blocks
         // the shutdown path; the connector's own cleanup remains bounded.
-        if (ownedMcp !== undefined) {
-          let mcpStopped = false;
-          try {
-            mcpStopped = await boundedMcpShutdown(ownedMcp, mcpShutdownMs);
-          } catch {
-            // The connector's own cleanup is bounded; proceed with close.
-          }
-          if (!mcpStopped) {
-            logger.warn("server.calendar_mcp_shutdown_timeout", {
-              status: safeReason,
-            });
-          }
-        }
+        await shutdownOwnedMcp(ownedMcp, {
+          event: "server.calendar_mcp_shutdown_timeout",
+          status: safeReason,
+        });
         // M5: the adopted owned dedicated write connector shuts down
         // bounded exactly like the read connector above (after the engine
         // drain, before the DB close). A budget loss never blocks shutdown.
         // Unadopted/disabled compositions never construct it, so there is
         // nothing to own or close for them.
-        if (ownedWriteMcp !== undefined) {
-          let writeStopped = false;
-          try {
-            writeStopped = await boundedMcpShutdown(
-              ownedWriteMcp,
-              mcpShutdownMs,
-            );
-          } catch {
-            // The connector's own cleanup is bounded; proceed with close.
-          }
-          if (!writeStopped) {
-            logger.warn("server.reschedule_write_shutdown_timeout", {
-              status: safeReason,
-            });
-          }
-        }
-        if (ownedCreateMcp !== undefined) {
-          let createStopped = false;
-          try {
-            createStopped = await boundedMcpShutdown(
-              ownedCreateMcp,
-              mcpShutdownMs,
-            );
-          } catch {
-            // The connector's own cleanup is bounded; proceed with close.
-          }
-          if (!createStopped) {
-            logger.warn("server.create_write_shutdown_timeout", {
-              status: safeReason,
-            });
-          }
-        }
+        await shutdownOwnedMcp(ownedWriteMcp, {
+          event: "server.reschedule_write_shutdown_timeout",
+          status: safeReason,
+        });
+        await shutdownOwnedMcp(ownedCreateMcp, {
+          event: "server.create_write_shutdown_timeout",
+          status: safeReason,
+        });
         // C21: the adopted hook is consumed before invoke (single-use even
         // across a drain-failure retry: the retry re-enters shutdown only
         // after the memo reset above, and the first pass never reached here).
@@ -4073,111 +3999,31 @@ export async function startServer(
     };
   } catch (error) {
     removeSignalHandlers();
-    clearTrialTimer();
-    clearAutotalkTimer();
+    clearShutdownTimers();
     // Any post-start failure path stops the shadow worker FIRST (abort +
     // await in-flight gateway work: no orphan model calls), then the trial
     // runner (bounded by the drain budget), then the memory
     // service (crash-recovery CLI/timer must not outlive startup), BEFORE
     // the DB close below. The original error still carries the failure.
-    if (shadow !== null) {
-      try {
-        await shadow.stop();
-      } catch {
-        // Best effort: the original startup error carries the failure.
-      }
-    }
-    // Settle owned auto-dispatch intake before the DB close below: a planner
-    // or gateway that ignores abort is settled by the service deadline.
-    if (autodispatch !== null) {
-      try {
-        await autodispatch.stop();
-      } catch {
-        // Best effort: the original startup error carries the failure.
-      }
-    }
-    if (trialRunner !== null) {
-      try {
-        await trialRunner.shutdown(drainMs);
-      } catch {
-        // Best effort: the original startup error carries the failure.
-      }
-    }
-    // Any post-start failure path (including memory started above) stops
-    // and awaits the memory service BEFORE the DB close below: a rejected
-    // startup must never leave its crash-recovery CLI/timer alive. The
-    // original error still carries the failure.
-    if (memory !== null) {
-      try {
-        await memory.stop();
-      } catch {
-        // Best effort: the original startup error carries the failure.
-      }
-    }
-    if (learning !== null) {
-      try {
-        await learning.stop();
-      } catch {
-        // Best effort: the original startup error carries the failure.
-      }
-    }
-    if (reflect !== null) {
-      try {
-        await reflect.stop();
-      } catch {
-        // Best effort: the original startup error carries the failure.
-      }
-    }
-    // Same rule for the notification projector: clear the deadline timer
-    // and await the in-flight drain BEFORE the DB close below.
-    if (notifications !== null) {
-      try {
-        await notifications.stop();
-      } catch {
-        // Best effort: the original startup error carries the failure.
-      }
-    }
-    if (monitor !== null) {
-      try {
-        await monitor.stop();
-      } catch {
-        // Best effort: the original startup error carries the failure.
-      }
-    }
-    // Shared background admission: clear deferred wakes BEFORE the DB close
-    // below (both services already stopped and closed above).
-    try {
-      backgroundResource.shutdown();
-    } catch {
-      // Best effort: the original startup error carries the failure.
-    }
-    if (ownedMcp !== undefined) {
-      try {
-        await boundedMcpShutdown(ownedMcp, mcpShutdownMs);
-      } catch {
-        // Best effort: the original startup error carries the failure.
-      }
-    }
-    if (ownedWriteMcp !== undefined) {
-      try {
-        await boundedMcpShutdown(ownedWriteMcp, mcpShutdownMs);
-      } catch {
-        // Best effort: the original startup error carries the failure.
-      }
-    }
-    if (ownedCreateMcp !== undefined) {
-      try {
-        await boundedMcpShutdown(ownedCreateMcp, mcpShutdownMs);
-      } catch {
-        // Best effort: the original startup error carries the failure.
-      }
-    }
-    const ownedStartupShutdown = takeOwnedActionShutdown();
-    try {
-      await boundedActionShutdown(ownedStartupShutdown, mcpShutdownMs);
-    } catch {
-      // Best effort: the original startup error carries the failure.
-    }
+    await runBestEffortCleanup([
+      () => (shadow === null ? undefined : shadow.stop()),
+      () => (autodispatch === null ? undefined : autodispatch.stop()),
+      () => (trialRunner === null ? undefined : trialRunner.shutdown(drainMs)),
+      () => (memory === null ? undefined : memory.stop()),
+      () => (learning === null ? undefined : learning.stop()),
+      () => (reflect === null ? undefined : reflect.stop()),
+      // Same rule for the notification projector: clear the deadline timer
+      // and await the in-flight drain BEFORE the DB close below.
+      () => (notifications === null ? undefined : notifications.stop()),
+      () => (monitor === null ? undefined : monitor.stop()),
+      // Shared background admission: clear deferred wakes BEFORE the DB close
+      // below (both services already stopped and closed above).
+      () => backgroundResource.shutdown(),
+      () => shutdownOwnedMcp(ownedMcp),
+      () => shutdownOwnedMcp(ownedWriteMcp),
+      () => shutdownOwnedMcp(ownedCreateMcp),
+    ]);
+    await shutdownOwnedActionBestEffort();
     closeAgora();
     if (handle !== undefined) {
       try {

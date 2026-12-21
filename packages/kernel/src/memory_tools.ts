@@ -52,6 +52,7 @@
 
 import { z } from "zod";
 import { ToolError, type ToolRegistration } from "./broker.js";
+import { codePointsMax } from "./kernel_validation.js";
 import type { KernelRepository } from "./repository.js";
 
 /* ------------------------------------------------------------------ */
@@ -127,10 +128,6 @@ const HANDLE_PATTERN = /^m[1-9][0-9]*$/;
  * `.max()` counts UTF-16 code units and would reject valid astral-plane
  * input. Server storage enforces the same code-point budgets.
  */
-function codePointsMax(maxCp: number): (value: string) => boolean {
-  return (value: string): boolean => Array.from(value).length <= maxCp;
-}
-
 export const MemorySearchToolInputSchema = z.strictObject({
   query: z.string().min(1).refine(codePointsMax(500)),
   limit: z.number().int().min(1).max(8).default(5),
