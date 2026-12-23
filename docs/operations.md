@@ -5771,6 +5771,40 @@ rollback: `docker compose --profile p40 stop main` →
 失敗する）。稼働中の runc コンテナはそのまま動き続ける。ドライバ更新後は
 コンテナを作り直す（bind mount / spec は作成時に解決）。
 
+### メインチャットモデル (Muse Glimmer 1.5 30B) — 2026-12-23 稼働
+
+2026-12-23 に Qwen4-35B-A3B から切り替えた。Companion は引き続き
+`127.0.0.1:18091` の `companion-main` を見るため、モデル名は同じで
+Companion 側の設定変更・再起動は不要。P40 の実測は decode 約 15.5 tok/s、
+prefill 約 245-275 tok/s、65536 ctx / q8_0 KV / vision / 2 slots で
+17,041 / 24,576 MiB、初回ロード約 28 秒。P40 では Flash Attention が
+自動無効化される。
+
+- 配置: `/srv/models/huggingface/muse-glimmer-1.5/`
+  - `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`
+  - `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`
+- image: `ghcr.io/ggml-org/llama.cpp@sha256:e9f4ea45636bff0fee09f1f922ad8fdf8a23ed89ceb473ef3621a133cde1912c`
+  (build 13642 / CUDA 12.8.1; Muse Glimmer 1.5 vision は PR #35153 以降)
+- 主な引数: `-c 65536 --cache-type-k q8_0 --cache-type-v q8_0 -ngl 99 -fa on
+  --jinja --parallel 2 --kv-unified --alias companion-main`、
+  `--chat-template-kwargs '{"reasoning_strength":"low"}'`、
+  `--reasoning-budget 1024`。`/srv/llm/.env` の `MAIN_MODEL_FILE` と
+  `MAIN_MMPROJ_FILE` で GGUF を指定する。
+- Muse は reasoning を無効化できないため、内部呼び出しの
+  `chat_template_kwargs: {enable_thinking: false}` は無視され得る。
+  サーバー既定の `reasoning_strength: low` と `--reasoning-budget 1024` が
+  上限になる。15.5 tok/s では 1024 reasoning だけで約 66 秒なので、
+  300 秒 step 上限を守るため budget を上げる場合は実測が必要。
+- 日本語の通常応答と tool calling は 2026-12-23 に P40 で実測成功
+  (通常応答 54.8 秒、tool call 17.4 秒)。vision projector はロード・推論とも
+  成功。日本語品質・長いエージェントターンは継続観察。
+
+rollback (Qwen4-35B-A3B へ戻す): `/srv/llm/.env.bak-20261223-pre-muse` と
+`/srv/llm/compose.yaml.bak-20261223-pre-muse` を元に戻し、
+`cd /srv/llm && docker compose --env-file .env --profile p40 up -d --force-recreate --no-deps main`。
+必要なら旧 image digest `sha256:69767ed034dd325226b3981e1ee5a4a54b74cc7de838b1142afc72eda444c061`
+を pull する。Muse の GGUF は残してある。
+
 ### Gemma MTP 投機デコード（履歴・rollback 専用）
 
 2026-10-22 以降、メインチャットモデルは Huihui Ornith 1.5 35B A3B。
