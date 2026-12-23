@@ -5787,17 +5787,24 @@ prefill 約 245-275 tok/s、65536 ctx / q8_0 KV / vision / 2 slots で
   (build 13642 / CUDA 12.8.1; Muse Glimmer 1.5 vision は PR #35153 以降)
 - 主な引数: `-c 65536 --cache-type-k q8_0 --cache-type-v q8_0 -ngl 99 -fa on
   --jinja --parallel 2 --kv-unified --alias companion-main`、
-  `--chat-template-kwargs '{"reasoning_strength":"low"}'`、
+  `--chat-template-kwargs '{"reasoning_effort":"low"}'`、
   `--reasoning-budget 1024`。`/srv/llm/.env` の `MAIN_MODEL_FILE` と
   `MAIN_MMPROJ_FILE` で GGUF を指定する。
+  GGUF 内蔵の chat template は `reasoning_effort` を読み、既定は `xhigh`。
+  `reasoning_strength` は無視される (2026-12-23 実測: `reasoning_strength: low`
+  では 54.8 秒・reasoning 1,821 文字、`reasoning_effort: low` ではウォーム時
+  10.8 秒・159 文字、再起動直後の初回は 26.8 秒・231 文字)。
+  Companion からは指定せずサーバー既定に任せる。
 - Muse は reasoning を無効化できないため、内部呼び出しの
   `chat_template_kwargs: {enable_thinking: false}` は無視され得る。
-  サーバー既定の `reasoning_strength: low` と `--reasoning-budget 1024` が
+  サーバー既定の `reasoning_effort: low` と `--reasoning-budget 1024` が
   上限になる。15.5 tok/s では 1024 reasoning だけで約 66 秒なので、
   300 秒 step 上限を守るため budget を上げる場合は実測が必要。
 - 日本語の通常応答と tool calling は 2026-12-23 に P40 で実測成功
-  (通常応答 54.8 秒、tool call 17.4 秒)。vision projector はロード・推論とも
-  成功。日本語品質・長いエージェントターンは継続観察。
+  (通常応答は再起動直後 26.8 秒・ウォーム時 10.8 秒、tool call 8.2 秒)。
+  vision projector はロード・推論とも成功。同一 10,958 トークン prompt の
+  2 回目は `cached_tokens=10957` / 1.14 秒 (初回 45.9 秒) で prefix cache が
+  効くことを確認済み。日本語品質・長いエージェントターンは継続観察。
 
 rollback (Qwen4-35B-A3B へ戻す): `/srv/llm/.env.bak-20261223-pre-muse` と
 `/srv/llm/compose.yaml.bak-20261223-pre-muse` を元に戻し、

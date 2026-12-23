@@ -73,10 +73,10 @@ services:
       - -fa
       - "on"
       - --jinja
-      # Muse Glimmer 1.5 defaults to high reasoning; low keeps replies within
-      # the 300s step budget on the P40 (~15.5 tok/s decode).
+      # The GGUF chat template reads reasoning_effort (default xhigh); low
+      # keeps replies within the 300s step budget on the P40 (~15.5 tok/s).
       - --chat-template-kwargs
-      - '{"reasoning_strength":"low"}'
+      - '{"reasoning_effort":"low"}'
       # Bound concurrency to 2 slots: abandoned relay requests kept running
       # (60s relay timeout), filling slots and overflowing the shared 65k KV
       # pool. --kv-unified keeps the shared pool instead of 2 x 32768.
