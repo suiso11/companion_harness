@@ -191,7 +191,8 @@ test("native SSE reconnect resumes and answers once", async ({
   await send(page, TEXT_HANG);
   const { runId } = await runWait;
   const sessionId = await sessionIdOf(page);
-  await expect(page.locator("#composer-send")).toBeDisabled();
+  // Send stays enabled during an active Run (queued sends allowed).
+  await expect(page.locator("#composer-send")).toBeEnabled();
   // Wait until the SSE stream is established AND at least one frame was
   // forwarded, so the native client holds a real Last-Event-ID to resume
   // with (dropping before any frame proves nothing about resume).
@@ -301,7 +302,8 @@ test("dropped SSE frame holds JSON catch-up while duplicate terminal callbacks a
   await expect(page.locator("#conversation")).not.toContainText(
     `echo:${TEXT_HANG}`,
   );
-  await expect(page.locator("#composer-send")).toBeDisabled();
+  // Run still active while the terminal is held: Send stays enabled.
+  await expect(page.locator("#composer-send")).toBeEnabled();
   // Both genuine terminal frames dispatched on the same native source while
   // serialized application awaits the missing event in the held real page.
   // Native wire Last-Event-ID is NOT the persisted application cursor.

@@ -11,11 +11,14 @@ import {
   CancelRunResponseSchema,
   CreateSessionRequestSchema,
   CreateSessionResponseSchema,
+  DeletePendingMessageResponseSchema,
   EventsQuerySchema,
   HistoryQuerySchema,
   IDEMPOTENCY_SCOPE_SESSIONS_CREATE,
   IdempotencyLookupQuerySchema,
   messageScope,
+  PendingMessageListResponseSchema,
+  PostMessageOrPendingResponseSchema,
   PostMessageRequestSchema,
   PostMessageResponseSchema,
   PostRetryRequestSchema,
@@ -88,16 +91,18 @@ export function registerSessionsRoutes(app: Hono, ctx: AppRouteContext): void {
           messageScope(sessionId),
         ),
       invoke: () =>
-        repo.postMessage(
+        repo.postMessageOrQueue(
           sessionId,
           { text, uiContext },
           { key, now: now(), timeZone: config.timeZone },
         ),
-      schema: PostMessageResponseSchema,
+      schema: PostMessageOrPendingResponseSchema,
       log: (body, status) => {
         logger.info("http.sessions.messages", {
           sessionId,
-          turnId: body.turnId,
+          ...("turnId" in body
+            ? { turnId: body.turnId }
+            : { pendingId: body.pending.id }),
           status,
           durationMs: Math.max(now() - started, 0),
         });
@@ -299,7 +304,7 @@ export function registerSessionsRoutes(app: Hono, ctx: AppRouteContext): void {
       return shuttingDown(c);
     }
     try {
-      const out = repo.postMessage(
+      const out = repo.postMessageOrQueue(
         session.id,
         {
           text: parsedBody.data.text,
@@ -307,15 +312,57 @@ export function registerSessionsRoutes(app: Hono, ctx: AppRouteContext): void {
         },
         { key: keyed.key, now: now(), timeZone: config.timeZone },
       );
-      const body = PostMessageResponseSchema.parse(out.body);
+      const body = PostMessageOrPendingResponseSchema.parse(out.body);
       logger.info("http.sessions.messages", {
         sessionId: session.id,
-        turnId: body.turnId,
+        ...("turnId" in body
+          ? { turnId: body.turnId }
+          : { pendingId: body.pending.id }),
         status: out.status,
         bytes: parsedBody.bytes,
         durationMs: Math.max(now() - started, 0),
       });
       return c.json(body, out.status as 202);
+    } catch (error) {
+      return mapDomainError(c, error);
+    }
+  });
+
+  app.get("/api/sessions/:sessionId/pending-messages", (c) => {
+    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
+    if ("response" in session) {
+      return session.response;
+    }
+    if (!strictQuery(c, []).ok) {
+      return validationError(c);
+    }
+    try {
+      const body = PendingMessageListResponseSchema.parse(
+        repo.listPendingMessages(session.id),
+      );
+      return c.json(body, 200);
+    } catch (error) {
+      return mapDomainError(c, error);
+    }
+  });
+
+  app.delete("/api/sessions/:sessionId/pending-messages/:pendingId", (c) => {
+    const session = requireUuid(c, c.req.param("sessionId"), "sessionId");
+    if ("response" in session) {
+      return session.response;
+    }
+    const pending = requireUuid(c, c.req.param("pendingId"), "pendingId");
+    if ("response" in pending) {
+      return pending.response;
+    }
+    if (!strictQuery(c, []).ok) {
+      return validationError(c);
+    }
+    try {
+      const body = DeletePendingMessageResponseSchema.parse(
+        repo.deletePendingMessage(session.id, pending.id),
+      );
+      return c.json(body, 200);
     } catch (error) {
       return mapDomainError(c, error);
     }

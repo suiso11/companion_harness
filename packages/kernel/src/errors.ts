@@ -149,6 +149,19 @@ export class SessionBusyError extends KernelStorageError {
   }
 }
 
+/** Pending-message queue for a session is full (409 `pending_queue_full`). */
+export class PendingQueueFullError extends KernelStorageError {
+  readonly sessionId: string;
+
+  constructor(sessionId: string) {
+    super(
+      "pending_queue_full",
+      `session ${sessionId} pending message queue is full`,
+    );
+    this.sessionId = sessionId;
+  }
+}
+
 /* ------------------------------------------------------------------ */
 /* M1 reference errors (§14.8, fixed lowercase codes).                  */
 /*                                                                     */

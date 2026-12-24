@@ -449,6 +449,7 @@ export {
   NewerDatabaseError,
   NotificationKeyConflictError,
   NotificationProjectionResetError,
+  PendingQueueFullError,
   PragmasError,
   ProposalHashMismatchError,
   ProposalStateConflictError,
@@ -744,6 +745,7 @@ export type {
 } from "./repository.js";
 export {
   createKernelRepository,
+  MAX_PENDING_MESSAGES_PER_SESSION,
   MEMORY_MAINTENANCE_OPS,
   MEMORY_MAINTENANCE_RETENTION_MS,
   MEMORY_MAINTENANCE_RETENTION_ROWS,

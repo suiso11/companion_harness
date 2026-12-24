@@ -19,6 +19,7 @@ import {
   LearningVersionConflictError,
   NotificationKeyConflictError,
   NotificationProjectionResetError,
+  PendingQueueFullError,
   ProposalHashMismatchError,
   ProposalStateConflictError,
   PurposeNotConfirmableError,
@@ -759,6 +760,17 @@ export function mapDomainError(c: Context, error: unknown): Response {
       409,
       "session_busy",
       "session already has an active run",
+    );
+  }
+  if (error instanceof PendingQueueFullError) {
+    return c.json(
+      {
+        error: {
+          code: "pending_queue_full",
+          message: "pending message queue is full",
+        },
+      },
+      409,
     );
   }
   // M5 proposal decision mapping (§18.4): both are 409 with fixed

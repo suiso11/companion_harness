@@ -168,20 +168,173 @@ describe("sessions + messages + idempotency", () => {
         },
       });
       expect(count(f.db, "turns")).toBe(1);
-      // Active run present: a second message is session_busy and not persisted.
-      const busy = await postJson(
+      // Active run present: a second message is queued as pending, not a Turn.
+      const queued = await postJson(
         f.app,
         `/api/sessions/${sessionId}/messages`,
         { text: "again" },
         { "idempotency-key": randomUUID() },
       );
-      expect(busy.status).toBe(409);
-      expect(
-        ((await busy.json()) as { error: { code: string } }).error.code,
-      ).toBe("session_busy");
+      expect(queued.status).toBe(202);
+      const queuedBody = (await queued.json()) as {
+        sessionId: string;
+        pending: { id: string; position: number; text: string };
+      };
+      expect(queuedBody.sessionId).toBe(sessionId);
+      expect(queuedBody.pending).toMatchObject({ position: 1, text: "again" });
+      expect(queuedBody.pending.id).not.toBe(accepted.run.id);
       expect(count(f.db, "turns")).toBe(1);
-      expect(count(f.db, "api_idempotency")).toBe(2);
+      expect(count(f.db, "api_idempotency")).toBe(3);
       void accepted;
+    } finally {
+      f.close();
+    }
+  });
+
+  it("queues pending messages FIFO, replays keys, and deletes entries", async () => {
+    const f = await makeApp();
+    try {
+      const sessionId = f.repo.createSession({
+        key: randomUUID(),
+        now: 1790000000000,
+      }).body.sessionId;
+      const first = await postJson(
+        f.app,
+        `/api/sessions/${sessionId}/messages`,
+        { text: "first" },
+        { "idempotency-key": randomUUID() },
+      );
+      expect(first.status).toBe(202);
+      const firstBody = (await first.json()) as { turnId: string };
+      expect(firstBody.turnId).toBeTruthy();
+
+      const key = randomUUID();
+      const second = await postJson(
+        f.app,
+        `/api/sessions/${sessionId}/messages`,
+        { text: "second" },
+        { "idempotency-key": key },
+      );
+      expect(second.status).toBe(202);
+      const secondBody = (await second.json()) as {
+        sessionId: string;
+        pending: { id: string; position: number; text: string };
+      };
+      expect(secondBody.pending).toMatchObject({ position: 1, text: "second" });
+
+      // Same key + body replays the stored pending response; different body
+      // conflicts even though the session is still busy.
+      const replay = await postJson(
+        f.app,
+        `/api/sessions/${sessionId}/messages`,
+        { text: "second" },
+        { "idempotency-key": key },
+      );
+      expect(replay.status).toBe(202);
+      expect(await replay.json()).toEqual(secondBody);
+      const conflict = await postJson(
+        f.app,
+        `/api/sessions/${sessionId}/messages`,
+        { text: "different" },
+        { "idempotency-key": key },
+      );
+      expect(conflict.status).toBe(409);
+
+      const third = await postJson(
+        f.app,
+        `/api/sessions/${sessionId}/messages`,
+        { text: "third" },
+        { "idempotency-key": randomUUID() },
+      );
+      expect(third.status).toBe(202);
+      const thirdBody = (await third.json()) as {
+        pending: { position: number };
+      };
+      expect(thirdBody.pending.position).toBe(2);
+
+      const list = await f.app.request(
+        `/api/sessions/${sessionId}/pending-messages`,
+        { headers: { host: "127.0.0.1" } },
+      );
+      expect(list.status).toBe(200);
+      const listBody = (await list.json()) as {
+        messages: Array<{ id: string; position: number; text: string }>;
+      };
+      expect(listBody.messages.map((m) => m.text)).toEqual(["second", "third"]);
+      expect(listBody.messages.map((m) => m.position)).toEqual([1, 2]);
+
+      const removed = await f.app.request(
+        `/api/sessions/${sessionId}/pending-messages/${secondBody.pending.id}`,
+        { method: "DELETE", headers: postHeaders() },
+      );
+      expect(removed.status).toBe(200);
+      expect(await removed.json()).toEqual({
+        ok: true,
+        id: secondBody.pending.id,
+      });
+      const afterDelete = await f.app.request(
+        `/api/sessions/${sessionId}/pending-messages`,
+        { headers: { host: "127.0.0.1" } },
+      );
+      const afterDeleteBody = (await afterDelete.json()) as {
+        messages: Array<{ text: string }>;
+      };
+      expect(afterDeleteBody.messages).toEqual([
+        expect.objectContaining({ text: "third" }),
+      ]);
+
+      const missing = await f.app.request(
+        `/api/sessions/${sessionId}/pending-messages/${randomUUID()}`,
+        { method: "DELETE", headers: postHeaders() },
+      );
+      expect(missing.status).toBe(404);
+    } finally {
+      f.close();
+    }
+  });
+
+  it("accepts a posted message normally once the active run is terminal", async () => {
+    const f = await makeApp();
+    try {
+      const sessionId = f.repo.createSession({
+        key: randomUUID(),
+        now: 1790000000000,
+      }).body.sessionId;
+      const active = f.repo.postMessage(
+        sessionId,
+        { text: "first" },
+        { key: randomUUID(), now: 1790000000000 },
+      ).body;
+      const queued = await postJson(
+        f.app,
+        `/api/sessions/${sessionId}/messages`,
+        { text: "while busy" },
+        { "idempotency-key": randomUUID() },
+      );
+      expect(queued.status).toBe(202);
+      const queuedBody = (await queued.json()) as { pending: unknown };
+      expect(queuedBody.pending).toBeTruthy();
+      f.repo.startRun(active.run.id, { now: 1790000000001 });
+      f.repo.completeRun(
+        active.run.id,
+        { version: 1, text: "answer" },
+        { now: 1790000000002 },
+      );
+      const accepted = await postJson(
+        f.app,
+        `/api/sessions/${sessionId}/messages`,
+        { text: "idle again" },
+        { "idempotency-key": randomUUID() },
+      );
+      expect(accepted.status).toBe(202);
+      const body = (await accepted.json()) as {
+        sessionId: string;
+        turnId: string;
+        run: { id: string; attempt: number; status: string };
+      };
+      expect(body.sessionId).toBe(sessionId);
+      expect(body.turnId).toBeTruthy();
+      expect(body.run).toMatchObject({ attempt: 1, status: "queued" });
     } finally {
       f.close();
     }

@@ -8,7 +8,11 @@ import {
   postJson,
   randomUuid,
 } from "./lib/api.js";
-import { autogrowTextarea, shouldSendOnKeydown } from "./lib/composer.js";
+import {
+  autogrowTextarea,
+  composerSendDisabled as composerGateDisabled,
+  shouldSendOnKeydown,
+} from "./lib/composer.js";
 import {
   appendDraftText,
   DRAFT_LABEL,
@@ -17,6 +21,7 @@ import {
 } from "./lib/draft.js";
 import FeatureNav from "./lib/FeatureNav.svelte";
 import Markdown from "./lib/Markdown.svelte";
+import type { PendingMessage } from "./lib/pending_messages.js";
 import {
   type ChatProposalCardView,
   conversationProposalCards,
@@ -117,6 +122,8 @@ interface Turn {
   seq?: number;
   kind?: string;
   text?: string;
+  /** Client-only marker for the optimistic bubble (never persisted). */
+  clientKey?: string;
   run: HistoryRun | null;
 }
 interface ProposalSummary {
@@ -202,6 +209,11 @@ let notice = $state("");
 let sending = $state(false);
 let activeRunId: string | null = $state(null);
 let activeTurnId: string | null = $state(null);
+// Durable queue of messages waiting for the active Run to finish.
+let pendingMessages: PendingMessage[] = $state([]);
+// One bounded post-settle adoption poll at a time (token invalidates stale
+// loops across session switches and repeated finish calls).
+let settleToken = 0;
 let runView: RunViewState = $state({ ...INITIAL_RUN_VIEW });
 let activeRunCursor = 0;
 let liveAnswer: AnswerPartView[] = $state([]);
@@ -366,9 +378,8 @@ function composerSendDisabled(): boolean {
   // boot (history + proposals + active-run discovery) to finish, so the
   // control never stays disabled through a slow boot and early submits
   // reach send() instead of being silently dropped on a disabled button.
-  if (sessionId === null || authExpired) return true;
-  if (sending || activeRunId !== null) return true;
-  return false;
+  // An active Run no longer disables Send: the message queues durably.
+  return composerGateDisabled({ sessionId, authExpired, sending });
 }
 
 function isActionRun(runId: string): boolean {
@@ -533,6 +544,8 @@ function resetChatState(): void {
   latestTurnSeq = 0;
   companionSeen.clear();
   pendingRequest = null;
+  pendingMessages = [];
+  settleToken += 1;
   for (const timer of pendingExpiryTimers.values()) window.clearTimeout(timer);
   pendingExpiryTimers = new Map();
   cards = [];
@@ -840,6 +853,49 @@ async function loadOlderHistory(): Promise<void> {
   }
 }
 
+// --- pending message queue ---
+function schedulePendingAdoption(finishedRunId: string | null): void {
+  if (!sessionId) return;
+  const sid = sessionId;
+  void adoptPromotedRun(sid, ++settleToken, finishedRunId);
+}
+
+async function refreshPendingMessages(): Promise<void> {
+  if (!sessionId) return;
+  const sid = sessionId;
+  const res = await fetchJson(
+    `/api/sessions/${encodeURIComponent(sid)}/pending-messages`,
+  );
+  if (sessionId !== sid || res.status !== 200) return;
+  const { parsePendingMessageList } = await import("./lib/pending_messages.js");
+  pendingMessages = parsePendingMessageList(res.body) ?? pendingMessages;
+}
+
+async function adoptPromotedRun(
+  sid: string,
+  token: number,
+  finishedRunId: string | null,
+): Promise<void> {
+  const { fetchActiveRun } = await import("./lib/pending_messages.js");
+  for (let i = 0; i < 12; i++) {
+    const active = await fetchActiveRun(sid);
+    await refreshPendingMessages();
+    if (active !== null && active.runId !== finishedRunId) {
+      // The server promoted a queued message: refresh both projections,
+      // then attach to the new run exactly like a fresh 202 start response.
+      await hydrateHistory();
+      if (token !== settleToken || sessionId !== sid) return;
+      if (active.turnId) {
+        activeTurnId = active.turnId;
+        runTurns.set(active.runId, active.turnId);
+      }
+      subscribe(active.runId);
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+}
+
 // --- send / retry / stop ---
 async function fetchUiContext(): Promise<unknown> {
   if (sessionId === null) return {};
@@ -866,7 +922,7 @@ async function send(inputOrigin?: "voice"): Promise<void> {
     showNotice("セッションを開始できませんでした");
     return;
   }
-  if (activeRunId !== null || sending) return;
+  if (sending) return;
   if (pendingRequest === null) {
     const text = input;
     if (text.trim().length === 0) return;
@@ -878,7 +934,16 @@ async function send(inputOrigin?: "voice"): Promise<void> {
     pendingRequest = request;
     // Optimistic user bubble (§16.2). A fresh send re-pins the V2 list.
     stickToBottom = true;
-    turns = [...turns, { turnId: "", kind: "user_text", text, run: null }];
+    turns = [
+      ...turns,
+      {
+        turnId: "",
+        clientKey: request.key,
+        kind: "user_text",
+        text,
+        run: null,
+      },
+    ];
     input = "";
     // Resize only after the cleared value reaches the DOM, otherwise the
     // textarea keeps its grown height with stale scrollHeight. Then keep
@@ -932,6 +997,26 @@ async function send(inputOrigin?: "voice"): Promise<void> {
     typeof run === "object" && run !== null
       ? (run as { id?: unknown }).id
       : null;
+  if (
+    posted.status === 202 &&
+    typeof posted.body === "object" &&
+    posted.body !== null &&
+    "pending" in posted.body
+  ) {
+    const { parseQueuedPending, upsertPendingMessage } = await import(
+      "./lib/pending_messages.js"
+    );
+    const queued = parseQueuedPending(posted.body, request.text, Date.now());
+    if (queued !== null) {
+      lsDel(LS_PENDING_KEY);
+      pendingRequest = null;
+      // Replace the optimistic turn bubble with the durable pending bubble.
+      turns = turns.filter((turn) => turn.clientKey !== request.key);
+      pendingMessages = upsertPendingMessage(pendingMessages, queued);
+      if (activeRunId === null) schedulePendingAdoption(null);
+      return;
+    }
+  }
   if (
     posted.status === 202 &&
     typeof body.turnId === "string" &&
@@ -1292,6 +1377,7 @@ function openCompanionStream(sid: string): void {
 }
 
 function finishActiveRun(): void {
+  const finishedRunId = activeRunId;
   closeStream();
   stopElapsedTimer();
   voiceFeeder?.reset();
@@ -1310,6 +1396,9 @@ function finishActiveRun(): void {
   } catch {
     // Best effort: teardown never breaks the chat page.
   }
+  // A queued message may have been promoted to the next Run: poll briefly
+  // and adopt it so the stream/history stay live without a manual reload.
+  if (pendingMessages.length > 0) schedulePendingAdoption(finishedRunId);
 }
 
 function subscribe(runId: string): void {
@@ -3301,6 +3390,8 @@ async function bootSession(): Promise<void> {
   if (sessionId !== sid) return;
   await hydrateHistory();
   if (sessionId !== sid) return;
+  await refreshPendingMessages();
+  if (sessionId !== sid) return;
   await syncActions();
   if (sessionId !== sid) return;
   await syncProposals();
@@ -3310,6 +3401,10 @@ async function bootSession(): Promise<void> {
   // dedups, and the terminal view releases the composer normally.
   if (descriptor !== null) {
     subscribe(descriptor.runId);
+  } else if (pendingMessages.length > 0) {
+    // Idle with a durable queue (e.g. reload during promotion): the engine
+    // pump drains it, so watch for the resulting Run.
+    schedulePendingAdoption(null);
   }
   openCompanionStream(sid);
 }
@@ -3555,7 +3650,7 @@ function evidenceForTurn(turn: Turn): {
     {#if !booted && turns.length === 0}
       <p>読み込み中…</p>
     {/if}
-    {#if booted && turns.length === 0 && activeRunId === null && cards.length === 0}
+    {#if booted && turns.length === 0 && activeRunId === null && cards.length === 0 && pendingMessages.length === 0}
       <div id="conversation-empty" role="status">
         <p>質問を入力してください</p>
       </div>
@@ -3570,7 +3665,7 @@ function evidenceForTurn(turn: Turn): {
         さらに古い履歴を読み込む
       </button>
     {/if}
-    {#each turns as turn (turn.turnId.length > 0 ? turn.turnId : `${turn.text ?? ""}-${turns.indexOf(turn)}`)}
+    {#each turns as turn (turn.turnId.length > 0 ? turn.turnId : (turn.clientKey ?? `${turn.text ?? ""}-${turns.indexOf(turn)}`))}
       <section
         data-turn-kind={turn.kind ?? ""}
         data-action-history={turn.kind === "action_approval" || turn.kind === "action_rejection"
@@ -3797,6 +3892,21 @@ function evidenceForTurn(turn: Turn): {
         </section>
       {/if}
     </div>
+    {#if pendingMessages.length && sessionId}
+      {#await import("./lib/PendingQueue.svelte") then module}
+        <module.default
+          {sessionId}
+          messages={pendingMessages}
+          onRemoved={(id) => {
+            pendingMessages = pendingMessages.filter((m) => m.id !== id);
+          }}
+          onError={() => {
+            showNotice("待機中のメッセージを取り消せませんでした");
+            void refreshPendingMessages();
+          }}
+        />
+      {/await}
+    {/if}
     {#each cards as card (card.proposalId)}
       {@const model = cardModel(card)}
       <section

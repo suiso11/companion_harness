@@ -48,6 +48,20 @@ export function shouldSendOnKeydown(input: ComposerKeyInput): boolean {
 }
 
 /**
+ * Send-button gate: a session must exist and auth must be live, and the
+ * previous message POST must have settled. An active Run does NOT disable
+ * Send — new text queues behind it.
+ */
+export function composerSendDisabled(gate: {
+  sessionId: string | null;
+  authExpired: boolean;
+  sending: boolean;
+}): boolean {
+  if (gate.sessionId === null || gate.authExpired) return true;
+  return gate.sending;
+}
+
+/**
  * Grow a textarea to its content, capped at `maxPx` (about 10 lines, then
  * it scrolls). No-op for non-elements so unit tests stay DOM-free.
  */

@@ -50,6 +50,8 @@ import {
   CreateSessionResponseSchema,
   countCodePoints,
   DeadlineScheduleViewSchema,
+  type DeletePendingMessageResponse,
+  DeletePendingMessageResponseSchema,
   EventsQuerySchema,
   type FrozenContext,
   FrozenContextSchema,
@@ -115,6 +117,12 @@ import {
   NotificationReadQuerySchema,
   type NotificationView,
   NotificationViewSchema,
+  type PendingMessage,
+  type PendingMessageListResponse,
+  PendingMessageListResponseSchema,
+  PendingMessageSchema,
+  type PostMessageOrPendingResponse,
+  PostMessageOrPendingResponseSchema,
   PostMessageRequestSchema,
   type PostMessageResponse,
   PostMessageResponseSchema,
@@ -299,6 +307,7 @@ import {
   IdempotencyConflictError,
   InvalidReferenceError,
   KernelStorageError,
+  PendingQueueFullError,
   ProposalHashMismatchError,
   ProposalStateConflictError,
   ReferenceNotFoundError,
@@ -908,6 +917,8 @@ export interface TransitionOptions {
 }
 
 const ACTIVE_STATUSES_SQL = "('queued','running','cancel_requested')";
+/** Bounded per-session pending queue (GET list schema caps at 100). */
+export const MAX_PENDING_MESSAGES_PER_SESSION = 20;
 
 function nowMs(input?: number): number {
   const now = input ?? Date.now();
@@ -1124,6 +1135,41 @@ interface RawTurn {
   frozen_context: string;
   created_at: number;
   next_run_attempt: number;
+}
+
+interface RawPendingMessage {
+  id: string;
+  session_id: string;
+  position: number;
+  input_json: string;
+  frozen_context: string;
+  strategy: string;
+  select_on_success: number;
+  created_at: number;
+}
+
+function parsePendingMessageRow(
+  row: Pick<RawPendingMessage, "id" | "position" | "input_json" | "created_at">,
+): PendingMessage {
+  const input = parseOrValidation(
+    () => parseTurnInput(JSON.parse(row.input_json)),
+    "pending message input_json",
+  );
+  if (input.kind !== "user_text") {
+    throw new RepositoryValidationError(
+      "pending message input must be user_text",
+    );
+  }
+  return parseOrValidation(
+    () =>
+      PendingMessageSchema.parse({
+        id: row.id,
+        position: row.position,
+        text: input.text,
+        createdAt: row.created_at,
+      }),
+    "pending message",
+  );
 }
 
 function parseTurnRow(row: RawTurn): TurnRow {
@@ -1450,11 +1496,11 @@ export function createKernelRepository(
     });
   }
 
-  function postMessage(
+  function prepareMessageRequest(
     sessionId: string,
     request: { text: string; uiContext?: Record<string, unknown> },
     options: PostMessageOptions,
-  ): AcceptedResponse<PostMessageResponse> {
+  ) {
     const session = requireId(sessionId, "sessionId");
     const key = requireKey(options.key);
     const now = nowMs(options.now);
@@ -1498,6 +1544,148 @@ export function createKernelRepository(
         timeZone: options.timeZone ?? "UTC",
       },
     );
+    return {
+      session,
+      key,
+      now,
+      parsed,
+      strategy,
+      selectOnSuccess,
+      timeZone,
+      turnInput,
+      scope,
+      hash,
+    };
+  }
+
+  function freezeMessageContext(
+    session: string,
+    now: number,
+    timeZone: string,
+    uiContext: Record<string, unknown>,
+  ): FrozenContext {
+    // M1: freeze the current ordered reference context into the new Turn.
+    // Retry reuses the original Turn row unchanged (no refreeze).
+    // Fail closed: createSession + 0002 backfill guarantee the row.
+    const contextRow = db
+      .prepare(
+        "SELECT version, items_json FROM session_reference_context WHERE session_id = ?",
+      )
+      .get(session) as { version: number; items_json: string } | undefined;
+    if (contextRow === undefined) {
+      throw new DatabaseStateInvalidError(
+        `reference context missing for session ${session}`,
+      );
+    }
+    const frozenItems = parseOrValidation(
+      () =>
+        ReferenceContextGetResponseSchema.parse({
+          version: contextRow.version,
+          items: JSON.parse(contextRow.items_json),
+        }),
+      "session reference context",
+    );
+    return parseOrValidation(
+      () =>
+        FrozenContextSchema.parse({
+          version: 1,
+          temporal: { now, timeZone },
+          uiContext,
+          referenceContext: {
+            version: frozenItems.version,
+            items: frozenItems.items,
+          },
+        }),
+      "post-message frozen context",
+    );
+  }
+
+  function insertQueuedTurnAndRun(
+    session: string,
+    sessionRow: SessionRow,
+    inputJson: string,
+    frozenContextJson: string,
+    strategy: string,
+    selectOnSuccess: boolean,
+    now: number,
+  ): { turnId: string; runId: string } {
+    const seq = sessionRow.nextTurnPosition;
+    const turnId = generateId();
+    const runId = generateId();
+    db.prepare(
+      "INSERT INTO turns (id, session_id, seq, input_json, frozen_context, created_at, next_run_attempt) VALUES (?, ?, ?, ?, ?, ?, 2)",
+    ).run(turnId, session, seq, inputJson, frozenContextJson, now);
+    db.prepare(
+      `INSERT INTO runs (id, turn_id, session_id, attempt, status, strategy,
+        result_json, error_code, event_seq, select_on_success,
+        tool_requests_used, created_at, started_at, finished_at, cancel_requested_at)
+       VALUES (?, ?, ?, 1, 'queued', ?, NULL, NULL, 0, ?, 0, ?, NULL, NULL, NULL)`,
+    ).run(runId, turnId, session, strategy, selectOnSuccess ? 1 : 0, now);
+    // Creation starts from an event_seq 0 row; the guarded append
+    // atomically produces the persisted run.queued seq 1.
+    appendEventInTx(db, runId, 0, "run.queued", { attempt: 1 }, now);
+    const moved = db
+      .prepare(
+        "UPDATE sessions SET next_turn_position = ?, last_active_at = ? WHERE id = ? AND next_turn_position = ?",
+      )
+      .run(seq + 1, now, session, seq);
+    if (moved.changes !== 1) {
+      throw new RepositoryValidationError(
+        "concurrent turn allocation conflict",
+      );
+    }
+    return { turnId, runId };
+  }
+
+  function insertPendingMessageInTx(
+    session: string,
+    inputJson: string,
+    frozenContextJson: string,
+    strategy: string,
+    selectOnSuccess: boolean,
+    now: number,
+  ): { id: string; position: number; createdAt: number } {
+    const row = db
+      .prepare(
+        "SELECT COALESCE(MAX(position), 0) + 1 AS position FROM pending_messages WHERE session_id = ?",
+      )
+      .get(session) as { position: number };
+    const id = generateId();
+    db.prepare(
+      `INSERT INTO pending_messages
+         (id, session_id, position, input_json, frozen_context, strategy, select_on_success, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      id,
+      session,
+      row.position,
+      inputJson,
+      frozenContextJson,
+      strategy,
+      selectOnSuccess ? 1 : 0,
+      now,
+    );
+    return { id, position: row.position, createdAt: now };
+  }
+
+  function postMessage(
+    sessionId: string,
+    request: { text: string; uiContext?: Record<string, unknown> },
+    options: PostMessageOptions,
+  ): AcceptedResponse<PostMessageResponse> {
+    const prepared = prepareMessageRequest(sessionId, request, options);
+    const {
+      session,
+      key,
+      now,
+      parsed,
+      strategy,
+      selectOnSuccess,
+      timeZone,
+      turnInput,
+      scope,
+      hash,
+    } = prepared;
     return withImmediateTx(db, () => {
       const existing = readStoredIdempotency(db, scope, key);
       if (existing !== null) {
@@ -1514,73 +1702,23 @@ export function createKernelRepository(
       if (sessionRow === null) {
         throw new RepositoryNotFoundError(`session ${session} not found`);
       }
-      // M1: freeze the current ordered reference context into the new Turn.
-      // Retry reuses the original Turn row unchanged (no refreeze).
-      // Fail closed: createSession + 0002 backfill guarantee the row.
-      const contextRow = db
-        .prepare(
-          "SELECT version, items_json FROM session_reference_context WHERE session_id = ?",
-        )
-        .get(session) as { version: number; items_json: string } | undefined;
-      if (contextRow === undefined) {
-        throw new DatabaseStateInvalidError(
-          `reference context missing for session ${session}`,
-        );
-      }
-      const frozenItems = parseOrValidation(
-        () =>
-          ReferenceContextGetResponseSchema.parse({
-            version: contextRow.version,
-            items: JSON.parse(contextRow.items_json),
-          }),
-        "session reference context",
+      const frozen = freezeMessageContext(
+        session,
+        now,
+        timeZone,
+        parsed.uiContext,
       );
-      const frozen = parseOrValidation(
-        () =>
-          FrozenContextSchema.parse({
-            version: 1,
-            temporal: { now, timeZone },
-            uiContext: parsed.uiContext,
-            referenceContext: {
-              version: frozenItems.version,
-              items: frozenItems.items,
-            },
-          }),
-        "post-message frozen context",
-      );
-      const seq = sessionRow.nextTurnPosition;
-      const turnId = generateId();
-      const runId = generateId();
+      let ids: { turnId: string; runId: string };
       try {
-        db.prepare(
-          "INSERT INTO turns (id, session_id, seq, input_json, frozen_context, created_at, next_run_attempt) VALUES (?, ?, ?, ?, ?, ?, 2)",
-        ).run(
-          turnId,
+        ids = insertQueuedTurnAndRun(
           session,
-          seq,
+          sessionRow,
           JSON.stringify(turnInput),
           JSON.stringify(frozen),
+          strategy,
+          selectOnSuccess,
           now,
         );
-        db.prepare(
-          `INSERT INTO runs (id, turn_id, session_id, attempt, status, strategy,
-            result_json, error_code, event_seq, select_on_success,
-            tool_requests_used, created_at, started_at, finished_at, cancel_requested_at)
-           VALUES (?, ?, ?, 1, 'queued', ?, NULL, NULL, 0, ?, 0, ?, NULL, NULL, NULL)`,
-        ).run(runId, turnId, session, strategy, selectOnSuccess ? 1 : 0, now);
-        // Creation starts from an event_seq 0 row; the guarded append
-        // atomically produces the persisted run.queued seq 1.
-        appendEventInTx(db, runId, 0, "run.queued", { attempt: 1 }, now);
-        const moved = db
-          .prepare(
-            "UPDATE sessions SET next_turn_position = ?, last_active_at = ? WHERE id = ? AND next_turn_position = ?",
-          )
-          .run(seq + 1, now, session, seq);
-        if (moved.changes !== 1) {
-          throw new RepositoryValidationError(
-            "concurrent turn allocation conflict",
-          );
-        }
       } catch (error) {
         if (error instanceof KernelStorageError) {
           throw error;
@@ -1590,12 +1728,16 @@ export function createKernelRepository(
         }
         throw error;
       }
-      const accepted: AcceptedRun = { id: runId, attempt: 1, status: "queued" };
+      const accepted: AcceptedRun = {
+        id: ids.runId,
+        attempt: 1,
+        status: "queued",
+      };
       const body = parseOrValidation(
         () =>
           PostMessageResponseSchema.parse({
             sessionId: session,
-            turnId,
+            turnId: ids.turnId,
             run: accepted,
           }),
         "post-message response",
@@ -1609,6 +1751,249 @@ export function createKernelRepository(
       }
       writeStoredIdempotency(db, scope, key, hash, 202, body, now);
       return { status: 202, body, replayed: false };
+    });
+  }
+
+  function postMessageOrQueue(
+    sessionId: string,
+    request: { text: string; uiContext?: Record<string, unknown> },
+    options: PostMessageOptions,
+  ): AcceptedResponse<PostMessageOrPendingResponse> {
+    const prepared = prepareMessageRequest(sessionId, request, options);
+    const {
+      session,
+      key,
+      now,
+      parsed,
+      strategy,
+      selectOnSuccess,
+      timeZone,
+      turnInput,
+      scope,
+      hash,
+    } = prepared;
+    return withImmediateTx(db, () => {
+      const existing = readStoredIdempotency(db, scope, key);
+      if (existing !== null) {
+        if (existing.requestHash !== hash) {
+          throw new IdempotencyConflictError(scope);
+        }
+        const body = parseOrValidation(
+          () => PostMessageOrPendingResponseSchema.parse(existing.responseBody),
+          "stored post-message body",
+        );
+        return { status: existing.responseStatus, body, replayed: true };
+      }
+      const sessionRow = readSession(db, session);
+      if (sessionRow === null) {
+        throw new RepositoryNotFoundError(`session ${session} not found`);
+      }
+      const frozen = freezeMessageContext(
+        session,
+        now,
+        timeZone,
+        parsed.uiContext,
+      );
+      const inputJson = JSON.stringify(turnInput);
+      const frozenJson = JSON.stringify(frozen);
+      const active = db
+        .prepare(
+          `SELECT id FROM runs WHERE session_id = ? AND status IN ${ACTIVE_STATUSES_SQL} LIMIT 1`,
+        )
+        .get(session) as { id: string } | undefined;
+      let body: PostMessageOrPendingResponse;
+      if (active !== undefined) {
+        const pendingCount = db
+          .prepare(
+            "SELECT COUNT(*) AS n FROM pending_messages WHERE session_id = ?",
+          )
+          .get(session) as { n: number };
+        if (pendingCount.n >= MAX_PENDING_MESSAGES_PER_SESSION) {
+          throw new PendingQueueFullError(session);
+        }
+        const pending = insertPendingMessageInTx(
+          session,
+          inputJson,
+          frozenJson,
+          strategy,
+          selectOnSuccess,
+          now,
+        );
+        body = parseOrValidation(
+          () =>
+            PostMessageOrPendingResponseSchema.parse({
+              sessionId: session,
+              pending: {
+                id: pending.id,
+                position: pending.position,
+                text: parsed.text,
+                createdAt: pending.createdAt,
+              },
+            }),
+          "post-message queued response",
+        );
+      } else {
+        let ids: { turnId: string; runId: string };
+        try {
+          ids = insertQueuedTurnAndRun(
+            session,
+            sessionRow,
+            inputJson,
+            frozenJson,
+            strategy,
+            selectOnSuccess,
+            now,
+          );
+        } catch (error) {
+          if (error instanceof KernelStorageError) {
+            throw error;
+          }
+          if (isBusyConstraint(error)) {
+            throw new SessionBusyError(session);
+          }
+          throw error;
+        }
+        const accepted: AcceptedRun = {
+          id: ids.runId,
+          attempt: 1,
+          status: "queued",
+        };
+        body = parseOrValidation(
+          () =>
+            PostMessageOrPendingResponseSchema.parse({
+              sessionId: session,
+              turnId: ids.turnId,
+              run: accepted,
+            }),
+          "post-message response",
+        );
+      }
+      if (shouldRecordAutonomyActivity(db)) {
+        recordUserActivityInTx(db, session, now);
+      }
+      writeStoredIdempotency(db, scope, key, hash, 202, body, now);
+      return { status: 202, body, replayed: false };
+    });
+  }
+
+  function listPendingMessages(sessionId: string): PendingMessageListResponse {
+    const session = requireId(sessionId, "sessionId");
+    if (readSession(db, session) === null) {
+      throw new RepositoryNotFoundError(`session ${session} not found`);
+    }
+    const rows = db
+      .prepare(
+        "SELECT id, position, input_json, created_at FROM pending_messages WHERE session_id = ? ORDER BY position ASC",
+      )
+      .all(session) as Array<{
+      id: string;
+      position: number;
+      input_json: string;
+      created_at: number;
+    }>;
+    return parseOrValidation(
+      () =>
+        PendingMessageListResponseSchema.parse({
+          messages: rows.map(parsePendingMessageRow),
+        }),
+      "pending message list response",
+    );
+  }
+
+  function deletePendingMessage(
+    sessionId: string,
+    pendingId: string,
+  ): DeletePendingMessageResponse {
+    const session = requireId(sessionId, "sessionId");
+    const pending = requireId(pendingId, "pendingId");
+    return withImmediateTx(db, () => {
+      if (readSession(db, session) === null) {
+        throw new RepositoryNotFoundError(`session ${session} not found`);
+      }
+      const deleted = db
+        .prepare("DELETE FROM pending_messages WHERE id = ? AND session_id = ?")
+        .run(pending, session);
+      if (deleted.changes !== 1) {
+        throw new RepositoryNotFoundError(
+          `pending message ${pending} not found in session ${session}`,
+        );
+      }
+      return parseOrValidation(
+        () =>
+          DeletePendingMessageResponseSchema.parse({ ok: true, id: pending }),
+        "delete-pending-message response",
+      );
+    });
+  }
+
+  function promotePendingMessages(
+    options: { now?: number; limit?: number } = {},
+  ): number {
+    const now = nowMs(options.now);
+    const limit = options.limit === undefined ? 8 : options.limit;
+    if (!Number.isInteger(limit) || limit < 1) {
+      throw new RepositoryValidationError("limit must be a positive integer");
+    }
+    // Lock-free fast path: pump() calls this every poll tick; avoid taking
+    // the write lock while every queued message's session still has an
+    // active Run (the common case during a long generation).
+    if (
+      db
+        .prepare(
+          `SELECT 1 FROM pending_messages p
+           WHERE NOT EXISTS (
+             SELECT 1 FROM runs r
+             WHERE r.session_id = p.session_id AND r.status IN ${ACTIVE_STATUSES_SQL}
+           )
+           LIMIT 1`,
+        )
+        .get() === undefined
+    ) {
+      return 0;
+    }
+    return withImmediateTx(db, () => {
+      const rows = db
+        .prepare(
+          `SELECT p.id, p.session_id, p.position, p.input_json, p.frozen_context,
+                  p.strategy, p.select_on_success, p.created_at
+           FROM pending_messages p
+           WHERE NOT EXISTS (
+             SELECT 1 FROM runs r
+             WHERE r.session_id = p.session_id AND r.status IN ${ACTIVE_STATUSES_SQL}
+           )
+           ORDER BY p.created_at ASC, p.rowid ASC
+           LIMIT ?`,
+        )
+        .all(limit) as RawPendingMessage[];
+      let promoted = 0;
+      for (const row of rows) {
+        const active = db
+          .prepare(
+            `SELECT id FROM runs WHERE session_id = ? AND status IN ${ACTIVE_STATUSES_SQL} LIMIT 1`,
+          )
+          .get(row.session_id) as { id: string } | undefined;
+        if (active !== undefined) {
+          continue;
+        }
+        const sessionRow = readSession(db, row.session_id);
+        if (sessionRow === null) {
+          throw new DatabaseStateInvalidError(
+            `session ${row.session_id} missing for pending message ${row.id}`,
+          );
+        }
+        insertQueuedTurnAndRun(
+          row.session_id,
+          sessionRow,
+          row.input_json,
+          row.frozen_context,
+          row.strategy,
+          row.select_on_success === 1,
+          now,
+        );
+        db.prepare("DELETE FROM pending_messages WHERE id = ?").run(row.id);
+        promoted += 1;
+      }
+      return promoted;
     });
   }
 
@@ -8696,6 +9081,10 @@ export function createKernelRepository(
   return {
     createSession,
     postMessage,
+    postMessageOrQueue,
+    listPendingMessages,
+    deletePendingMessage,
+    promotePendingMessages,
     postCompanionMessage,
     listCompanionMessagesForward,
     latestSessionId,

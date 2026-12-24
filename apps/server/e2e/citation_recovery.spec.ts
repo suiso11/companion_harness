@@ -492,8 +492,9 @@ test("C06: active reload resubscribes natively and releases the held strategy to
       localStorage.getItem("ch.pendingKey"),
     ),
   ).toBe(null);
-  // Discovery recovers the active run: Send disabled, Stop visible.
-  await expect(page.locator("#composer-send")).toBeDisabled();
+  // Discovery recovers the active run: Send enabled (queued sends allowed),
+  // Stop visible.
+  await expect(page.locator("#composer-send")).toBeEnabled();
   await expect(page.locator("#composer-stop")).toBeVisible();
   expect(mutations.requests).toEqual([]);
 
@@ -823,8 +824,9 @@ test("C06: SSE-blocked reload falls back to a JSON replay from the reducer curso
         localStorage.getItem("ch.pendingKey"),
       ),
     ).toBe(null);
-    // Discovery recovers the active run: Send disabled, Stop visible.
-    await expect(page.locator("#composer-send")).toBeDisabled();
+    // Discovery recovers the active run: Send enabled (queued sends
+    // allowed), Stop visible.
+    await expect(page.locator("#composer-send")).toBeEnabled();
     await expect(page.locator("#composer-stop")).toBeVisible();
 
     // The real JSON fallback catch-up must start from the IN-MEMORY reducer
@@ -836,7 +838,7 @@ test("C06: SSE-blocked reload falls back to a JSON replay from the reducer curso
     await expect(page.locator("#composer-notice")).toContainText("生成中", {
       timeout: 15_000,
     });
-    await expect(page.locator("#composer-send")).toBeDisabled();
+    await expect(page.locator("#composer-send")).toBeEnabled();
     await expect(page.locator("#composer-stop")).toBeVisible();
     expect(mutations.requests).toEqual([]);
 
@@ -885,7 +887,7 @@ test("C06: SSE-blocked reload falls back to a JSON replay from the reducer curso
   }
 });
 
-test("C06: recovered active run keeps the composer busy and rejects a submit while the final history is held", async ({
+test("C06: recovered active run keeps Send enabled without mutating while the final history is held", async ({
   page,
   request,
 }) => {
@@ -921,28 +923,17 @@ test("C06: recovered active run keeps the composer busy and rejects a submit whi
     await expect.poll(() => hydrationRequests).toBeGreaterThanOrEqual(1);
     expect(await sessionIdOf(page)).toBe(sessionId);
 
-    // The recovered run already owns the composer: Send disabled, Stop
-    // visible, and the input stays enabled (§16.3 type-while-active).
-    await expect(page.locator("#composer-send")).toBeDisabled();
+    // The recovered run owns the active-run slot: Send stays enabled
+    // (queued sends allowed), Stop is visible, and the input stays enabled.
+    await expect(page.locator("#composer-send")).toBeEnabled();
     await expect(page.locator("#composer-stop")).toBeVisible();
     await expect(page.locator("#composer-input")).toBeEnabled();
-
-    // A user submit attempt while history is held is rejected by the active
-    // run guard: no message/retry/cancel POST and no pending key appears.
-    await page.locator("#composer-input").fill(TEXT_HANG);
-    await page.locator("#composer-input").press("Enter");
-    await expect(page.locator("#composer-send")).toBeDisabled();
     expect(mutations.requests).toEqual([]);
-    expect(
-      await page.evaluate((): string | null =>
-        localStorage.getItem("ch.pendingKey"),
-      ),
-    ).toBe(null);
 
-    // Release the genuine hydration gate; the run is still held, so the
-    // composer stays busy with no mutation fired.
+    // Release the genuine hydration gate; the run is still held and the
+    // composer stays usable with no mutation fired.
     releaseHistory();
-    await expect(page.locator("#composer-send")).toBeDisabled();
+    await expect(page.locator("#composer-send")).toBeEnabled();
     await expect(page.locator("#composer-stop")).toBeVisible();
     expect(mutations.requests).toEqual([]);
 
@@ -1008,7 +999,7 @@ test("C06: cancel_requested reload seeds the stop notice before the native termi
   await page.locator("#composer-stop").click();
   expect((await cancelResponse).ok()).toBe(true);
   await expect(page.locator("#composer-notice")).toContainText("停止しました");
-  await expect(page.locator("#composer-send")).toBeDisabled();
+  await expect(page.locator("#composer-send")).toBeEnabled();
   await expect(page.locator("#composer-stop")).toBeVisible();
   await expect
     .poll(async () => canonicalRunStatus(request, sessionId, runId))
@@ -1045,13 +1036,13 @@ test("C06: cancel_requested reload seeds the stop notice before the native termi
     expect(await sessionIdOf(page)).toBe(sessionId);
 
     // Discovery returned cancel_requested: the stop notice renders BEFORE
-    // any subscription, Send stays disabled, Stop stays visible, the input
+    // any subscription, Send stays enabled, Stop stays visible, the input
     // stays enabled, and the stored resume cursor is NOT advanced from the
     // discovery eventSeq.
     await expect(page.locator("#composer-notice")).toContainText(
       "停止しました",
     );
-    await expect(page.locator("#composer-send")).toBeDisabled();
+    await expect(page.locator("#composer-send")).toBeEnabled();
     await expect(page.locator("#composer-stop")).toBeVisible();
     await expect(page.locator("#composer-input")).toBeEnabled();
     expect(

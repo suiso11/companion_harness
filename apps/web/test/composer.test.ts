@@ -1,6 +1,43 @@
 // V4 composer unit tests: Enter/Shift+Enter/IME handling (DOM-free).
 import { describe, expect, test } from "vitest";
-import { shouldSendOnKeydown } from "../src/lib/composer.js";
+import {
+  composerSendDisabled,
+  shouldSendOnKeydown,
+} from "../src/lib/composer.js";
+
+describe("composerSendDisabled", () => {
+  test("enabled with a session unless a send is in flight", () => {
+    // An active Run no longer gates Send: the message queues behind it.
+    expect(
+      composerSendDisabled({
+        sessionId: "s",
+        authExpired: false,
+        sending: false,
+      }),
+    ).toBe(false);
+    expect(
+      composerSendDisabled({
+        sessionId: "s",
+        authExpired: false,
+        sending: true,
+      }),
+    ).toBe(true);
+    expect(
+      composerSendDisabled({
+        sessionId: null,
+        authExpired: false,
+        sending: false,
+      }),
+    ).toBe(true);
+    expect(
+      composerSendDisabled({
+        sessionId: "s",
+        authExpired: true,
+        sending: false,
+      }),
+    ).toBe(true);
+  });
+});
 
 describe("shouldSendOnKeydown", () => {
   test("plain Enter sends", () => {
