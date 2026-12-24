@@ -51,7 +51,8 @@ test("JSON fallback continues through long run and delayed pages without overlap
   expect(held.pagesInFlight).toBe(1);
   await page.locator("#composer-input").fill("draft while polling");
   await page.locator("#composer-input").press("End");
-  await expect(page.locator("#composer-send")).toBeDisabled();
+  // Send stays enabled while a Run is active (new text queues).
+  await expect(page.locator("#composer-send")).toBeEnabled();
   // Bounded absence observation spans two configured 1s poll intervals.
   await page.waitForTimeout(2200);
   const delayed = await faultStatus(request);
@@ -136,7 +137,8 @@ test("JSON fallback recovers from transient errors and successful pages reset th
   await expect(page.locator("#composer-notice")).not.toContainText(
     FAILURE_NOTICE,
   );
-  await expect(page.locator("#composer-send")).toBeDisabled();
+  // Active run: Send stays enabled (queued sends allowed).
+  await expect(page.locator("#composer-send")).toBeEnabled();
   await strategy(request, "release");
   await expect(
     page
@@ -212,7 +214,8 @@ test("JSON fallback observes real cancel_requested as active and polls until can
     .toBeGreaterThanOrEqual(2);
   await page.locator("#composer-stop").click();
   await expect(page.locator("#composer-notice")).toContainText("停止しました");
-  await expect(page.locator("#composer-send")).toBeDisabled();
+  // cancel_requested is still active: Send stays enabled (queued sends).
+  await expect(page.locator("#composer-send")).toBeEnabled();
   await expect(page.locator("#composer-stop")).toBeVisible();
   const requested = await canonical(request, ids.sessionId, ids.runId);
   expect(requested.run.status).toBe("cancel_requested");
@@ -228,7 +231,7 @@ test("JSON fallback observes real cancel_requested as active and polls until can
       intervals: [100],
     })
     .toBeGreaterThan(observed.pagesFinished);
-  await expect(page.locator("#composer-send")).toBeDisabled();
+  await expect(page.locator("#composer-send")).toBeEnabled();
   await strategy(request, "release");
   await expect(page.locator("#composer-stop")).toBeHidden();
   await expect(page.locator("#composer-send")).toBeEnabled();

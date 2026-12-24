@@ -177,6 +177,11 @@ export class RunEngine {
     if (!this.started || this.stopped || this.draining) {
       return 0;
     }
+    try {
+      this.repo.promotePendingMessages({ now: this.clock.now() });
+    } catch {
+      // Pending promotion failures never stop the scheduler; next tick retries.
+    }
     const room = this.maxConcurrency - this.inFlight.size;
     if (room <= 0) {
       return 0;

@@ -472,11 +472,11 @@ test("reload during held post-marker write hides every Stop and cancel API 409s"
   await expect(card).toHaveAttribute("data-action-marker", "committed");
   await expect(page.locator("[data-action-stop='true']")).toBeHidden();
   // Reload adopts the still-executing Action run as the generic active run:
-  // the composer stays busy (Send disabled) but must offer NO Stop, and no
+  // Send stays enabled (queued sends allowed) but must offer NO Stop, and no
   // card Stop may exist either.
   await page.reload();
   await expect(page.locator("#composer")).toBeVisible();
-  await expect(page.locator("#composer-send")).toBeDisabled();
+  await expect(page.locator("#composer-send")).toBeEnabled();
   const composerStop = page.locator("#composer-stop");
   await expect(composerStop).toBeHidden();
   await expect(composerStop).toBeDisabled();

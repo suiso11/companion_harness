@@ -189,6 +189,47 @@ export const PostMessageResponseSchema = z.strictObject({
 });
 export type PostMessageResponse = z.infer<typeof PostMessageResponseSchema>;
 
+/** Durable pending-message queue entry (FIFO by position). */
+export const PendingMessageSchema = z.strictObject({
+  id: UuidSchema,
+  position: z.number().int().min(1),
+  text: z.string().min(1),
+  createdAt: UnixMsSchema,
+});
+export type PendingMessage = z.infer<typeof PendingMessageSchema>;
+
+export const PendingMessageListResponseSchema = z.strictObject({
+  messages: z.array(PendingMessageSchema).max(100),
+});
+export type PendingMessageListResponse = z.infer<
+  typeof PendingMessageListResponseSchema
+>;
+
+/** 202 Accepted while the session already has an active Run. */
+export const PostMessageQueuedResponseSchema = z.strictObject({
+  sessionId: UuidSchema,
+  pending: PendingMessageSchema,
+});
+export type PostMessageQueuedResponse = z.infer<
+  typeof PostMessageQueuedResponseSchema
+>;
+
+export const PostMessageOrPendingResponseSchema = z.union([
+  PostMessageResponseSchema,
+  PostMessageQueuedResponseSchema,
+]);
+export type PostMessageOrPendingResponse = z.infer<
+  typeof PostMessageOrPendingResponseSchema
+>;
+
+export const DeletePendingMessageResponseSchema = z.strictObject({
+  ok: z.literal(true),
+  id: UuidSchema,
+});
+export type DeletePendingMessageResponse = z.infer<
+  typeof DeletePendingMessageResponseSchema
+>;
+
 /**
  * POST /api/sessions/:sessionId/turns/:turnId/retries request. Retry
  * reuses the Turn's frozen input, so the body is empty (strict).

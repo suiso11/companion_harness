@@ -47,14 +47,14 @@ test("send answers with the deterministic echo", async ({ page }) => {
   await expect(page.locator("#composer-stop")).toBeHidden();
 });
 
-test("type while active keeps submit disabled, stop cancels the run", async ({
+test("type while active keeps send enabled, stop cancels the run", async ({
   page,
 }) => {
   await send(page, TEXT_HANG);
-  // Run active: submit disabled, stop offered.
-  await expect(page.locator("#composer-send")).toBeDisabled();
+  // Run active: Send stays enabled (new text queues), stop offered.
+  await expect(page.locator("#composer-send")).toBeEnabled();
   await expect(page.locator("#composer-stop")).toBeVisible();
-  // Type-while-active: the input stays enabled (no message queue).
+  // Type-while-active: the input stays enabled and accepts text.
   const input = page.locator("#composer-input");
   await expect(input).toBeEnabled();
   await input.fill("typing while generating");
@@ -71,6 +71,43 @@ test("type while active keeps submit disabled, stop cancels the run", async ({
   await expect(page.locator("#composer-send")).toBeEnabled();
   await expect(page.locator("#composer-stop")).toBeHidden();
   await expect(page.locator("#conversation")).not.toContainText("もう一度生成");
+});
+
+test("queues a message while a run is active and promotes it", async ({
+  page,
+  request,
+}) => {
+  await send(page, TEXT_HANG);
+  await expect(page.locator("#composer-stop")).toBeVisible();
+  await send(page, TEXT_OK);
+  const pending = page.locator('[data-pending-message="true"]');
+  await expect(pending).toContainText("待機中");
+  await expect(pending).toContainText(TEXT_OK);
+  await control(request, "/release");
+  await expect(page.locator("#conversation")).toContainText(`echo:${TEXT_OK}`, {
+    timeout: 15_000,
+  });
+  await expect(pending).toHaveCount(0);
+});
+
+test("cancels a queued message before it runs", async ({ page, request }) => {
+  await send(page, TEXT_HANG);
+  await expect(page.locator("#composer-stop")).toBeVisible();
+  await send(page, "queued to cancel");
+  const pending = page.locator('[data-pending-message="true"]');
+  await expect(pending).toContainText("queued to cancel");
+  await pending
+    .getByRole("button", { name: "待機中のメッセージを取り消す" })
+    .click();
+  await expect(pending).toHaveCount(0);
+  await control(request, "/release");
+  await expect(page.locator("#conversation")).toContainText(
+    `echo:${TEXT_HANG}`,
+    { timeout: 15_000 },
+  );
+  await expect(page.locator("#conversation")).not.toContainText(
+    "queued to cancel",
+  );
 });
 
 test("failure surfaces a retry that succeeds", async ({ page, request }) => {

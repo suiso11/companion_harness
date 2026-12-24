@@ -904,6 +904,7 @@ export function sanitizeStartupErrorStatus(error: unknown): string {
 function afterRepoCall<
   K extends
     | "postMessage"
+    | "postMessageOrQueue"
     | "postRetry"
     | "completeRun"
     | "cancelRun"
@@ -1657,6 +1658,9 @@ export async function startServer(
       postMessage: afterRepoCall(inner, "postMessage", () => {
         service.notifyForeground();
       }),
+      postMessageOrQueue: afterRepoCall(inner, "postMessageOrQueue", () => {
+        service.notifyForeground();
+      }),
       postRetry: afterRepoCall(inner, "postRetry", () => {
         service.notifyForeground();
       }),
@@ -1696,6 +1700,14 @@ export async function startServer(
       postMessage: afterRepoCall(
         inner,
         "postMessage",
+        () => {
+          service.notifyForeground();
+        },
+        true,
+      ),
+      postMessageOrQueue: afterRepoCall(
+        inner,
+        "postMessageOrQueue",
         () => {
           service.notifyForeground();
         },
@@ -1755,6 +1767,14 @@ export async function startServer(
       postMessage: afterRepoCall(
         inner,
         "postMessage",
+        () => {
+          service.notifyForeground();
+        },
+        true,
+      ),
+      postMessageOrQueue: afterRepoCall(
+        inner,
+        "postMessageOrQueue",
         () => {
           service.notifyForeground();
         },
@@ -3371,6 +3391,12 @@ export async function startServer(
           notifyTrialForeground();
           return (innerRepo.postMessage as (...a: never[]) => unknown)(...args);
         }) as KernelRepository["postMessage"],
+        postMessageOrQueue: ((...args: never[]) => {
+          notifyTrialForeground();
+          return (innerRepo.postMessageOrQueue as (...a: never[]) => unknown)(
+            ...args,
+          );
+        }) as KernelRepository["postMessageOrQueue"],
         postRetry: ((...args: never[]) => {
           notifyTrialForeground();
           return (innerRepo.postRetry as (...a: never[]) => unknown)(...args);
